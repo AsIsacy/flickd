@@ -17,3 +17,8 @@
 
 "tooltip.normal" = "Flickd — Trackpad Gestures & Mouse Scroll";
 "tooltip.ax_missing" = "Flickd — Accessibility Permission Required";
+
+"alert.login_item_failed.title" = "Unable to Update Launch at Login";
+"alert.login_item_failed.message" = "macOS could not update Flickd's Launch at Login setting (%@). You can also manage it manually in System Settings → General → Login Items.";
+"alert.login_item_failed.open_settings" = "Open Login Items Settings";
+"alert.ok" = "OK";

@@ -64,13 +64,14 @@ make uninstall  # Quit and remove /Applications/Flickd.app (preserves config.jso
 ### CLI Flags (Headless / Debug / Custom Config)
 
 ```text
-/Applications/Flickd.app/Contents/MacOS/flickd [--headless] [--debug] [--prompt-accessibility] [--config <path>] [--help]
+/Applications/Flickd.app/Contents/MacOS/flickd [--headless] [--debug] [--prompt-accessibility] [--config <path>] [--unregister-login-item] [--help]
 ```
 
 - `--headless`: run in the background without creating a menu bar icon (single-instance protection still applies; opening `/Applications/Flickd.app` later promotes it to show the menu bar icon).
 - `-d, --debug`: enable verbose debug logs in `~/Library/Logs/flickd.log`.
 - `--prompt-accessibility`: prompt for Accessibility permission even in `--headless` mode.
 - `-c, --config <path>`: load/save configuration from a custom JSON path.
+- `--unregister-login-item`: unregister the `SMAppService` Launch at Login item and exit (used automatically during uninstall).
 
 ## Configuration
 

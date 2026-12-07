@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct TestFailure: Error, CustomStringConvertible {
@@ -162,13 +163,37 @@ public func assertApproxEqual(
 @main
 public struct FlickdTestMain {
     public static func main() {
+        // Isolate Logger.shared to a temporary file unless caller already overrode FLICKD_LOG_PATH,
+        // so running tests never pollutes ~/Library/Logs/flickd.log.
+        var autoTempLogPath: String? = nil
+        if ProcessInfo.processInfo.environment["FLICKD_LOG_PATH"]?.isEmpty ?? true {
+            let path = FileManager.default.temporaryDirectory
+                .appendingPathComponent("flickd-test-shared-\(UUID().uuidString).log").path
+            setenv("FLICKD_LOG_PATH", path, 1)
+            autoTempLogPath = path
+        }
+
         let runner = TestRunner()
-        ConfigTests.register(in: runner)
-        GestureFilterTests.register(in: runner)
-        LocalizationTests.register(in: runner)
-        SystemIntegrationTests.register(in: runner)
-        StatusBarTests.register(in: runner)
+        let isBundledMode = Bundle.main.bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame
+            || CommandLine.arguments.contains("--bundle-mode")
+
+        if isBundledMode {
+            AppBundleForwardFlowTests.registerInBundleTests(in: runner)
+        } else {
+            ConfigTests.register(in: runner)
+            GestureFilterTests.register(in: runner)
+            LocalizationTests.register(in: runner)
+            SystemIntegrationTests.register(in: runner)
+            StatusBarTests.register(in: runner)
+            EngineForwardFlowTests.register(in: runner)
+            AppBundleForwardFlowTests.registerCLIHostTests(in: runner)
+        }
+
         let code = runner.runAll()
+        if let path = autoTempLogPath {
+            try? FileManager.default.removeItem(atPath: path)
+            try? FileManager.default.removeItem(atPath: path + ".1")
+        }
         exit(code)
     }
 }

@@ -16,8 +16,10 @@ final class MultitouchBridge {
     private struct AttachedDevice {
         let device: MTDeviceRef
         let serviceID: UInt64
+        let callback: MTContactCallbackFunction
     }
 
+    private let logger: Logger
     private let handle: UnsafeMutableRawPointer
     private let createList: CreateListFn
     private let registerCb: RegisterCbFn
@@ -52,11 +54,11 @@ final class MultitouchBridge {
     private var terminatedIterator: io_iterator_t = 0
     private var pendingReattachWork: DispatchWorkItem?
 
-    init?() {
+    init?(logger: Logger = .shared) {
         precondition(MemoryLayout<MTTouch>.stride == 96, "MTTouch stride mismatch: expected 96, got \(MemoryLayout<MTTouch>.stride)")
         let path = "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport"
         guard let h = dlopen(path, RTLD_LAZY) else {
-            logError("Failed to dlopen MultitouchSupport.framework")
+            logger.error("Failed to dlopen MultitouchSupport.framework")
             return nil
         }
         guard
@@ -65,9 +67,11 @@ final class MultitouchBridge {
             let pStart = dlsym(h, "MTDeviceStart"),
             let pStop = dlsym(h, "MTDeviceStop")
         else {
-            logError("Missing required MultitouchSupport symbols")
+            dlclose(h)
+            logger.error("Missing required MultitouchSupport symbols")
             return nil
         }
+        self.logger = logger
         self.handle = h
         self.createList = unsafeBitCast(pCreate, to: CreateListFn.self)
         self.registerCb = unsafeBitCast(pReg, to: RegisterCbFn.self)
@@ -81,10 +85,11 @@ final class MultitouchBridge {
     }
 
     deinit {
+        onBeforeReattach = nil
+        onDevicesChanged = nil
         stopDeviceMonitoring()
-        if let cb = registeredCallback {
-            detachAll(callback: cb)
-        }
+        detachDevices(notifyCount: false)
+        dlclose(handle)
     }
 
     private func updateConnectedCount(_ count: Int) {
@@ -108,7 +113,7 @@ final class MultitouchBridge {
             if dimsFn(dev, &w, &h) == 0 && w > 0 {
                 // Dimensions are in hundredths of mm (e.g., ~16000 for trackpad, ~5100 for Magic Mouse)
                 let widthMM = w > 1000 ? w / 100 : w
-                logDebug("External multitouch device dims: \(w)x\(h) (widthMM≈\(widthMM))")
+                logger.debug("External multitouch device dims: \(w)x\(h) (widthMM≈\(widthMM))")
                 return widthMM >= 80
             }
         }
@@ -153,7 +158,7 @@ final class MultitouchBridge {
         registeredCallback = callback
         guard notifyPort == nil else { return }
         guard let port = IONotificationPortCreate(kIOMainPortDefault) else {
-            logError("Failed to create IOKit notification port for AppleMultitouchDevice")
+            logger.error("Failed to create IOKit notification port for AppleMultitouchDevice")
             return
         }
         let source = IONotificationPortGetRunLoopSource(port).takeUnretainedValue()
@@ -174,7 +179,7 @@ final class MultitouchBridge {
             if kr == KERN_SUCCESS {
                 _ = drainIterator(matchedIterator)
             } else {
-                logError("IOServiceAddMatchingNotification(matched) failed: \(kr)")
+                logger.error("IOServiceAddMatchingNotification(matched) failed: \(kr)")
             }
         }
 
@@ -190,7 +195,7 @@ final class MultitouchBridge {
             if kr == KERN_SUCCESS {
                 _ = drainIterator(terminatedIterator)
             } else {
-                logError("IOServiceAddMatchingNotification(terminated) failed: \(kr)")
+                logger.error("IOServiceAddMatchingNotification(terminated) failed: \(kr)")
             }
         }
     }
@@ -229,7 +234,7 @@ final class MultitouchBridge {
     fileprivate func handleIOKitNotification(iterator: io_iterator_t, event: String) {
         let count = drainIterator(iterator)
         guard count > 0 else { return }
-        logInfo("IOKit AppleMultitouchDevice \(event) (\(count)); scheduling re-attach")
+        logger.info("IOKit AppleMultitouchDevice \(event) (\(count)); scheduling re-attach")
         scheduleReattach(delay: 0.35, reason: "IOKit \(event)")
     }
 
@@ -245,7 +250,6 @@ final class MultitouchBridge {
     }
 
     func attachAll(callback: MTContactCallbackFunction, reason: String = "startup") {
-        registeredCallback = callback
         pendingReattachWork?.cancel()
         pendingReattachWork = nil
         if reason != "device initialization retry" {
@@ -253,7 +257,8 @@ final class MultitouchBridge {
         }
 
         let liveIOKitIDs = queryIOKitServiceIDs()
-        detachAll(callback: callback)
+        detachDevices(notifyCount: false)
+        registeredCallback = callback
 
         var seenFromMTList: Set<UInt64> = []
         if let cfArr = createList()?.takeRetainedValue() {
@@ -266,16 +271,16 @@ final class MultitouchBridge {
                     seenFromMTList.insert(sid)
                 }
                 guard isTrackpad(dev) else {
-                    logDebug("Skipping non-trackpad multitouch device \(dev) (id=0x\(String(sid, radix: 16)))")
+                    logger.debug("Skipping non-trackpad multitouch device \(dev) (id=0x\(String(sid, radix: 16)))")
                     continue
                 }
                 _ = Unmanaged<AnyObject>.fromOpaque(dev).retain()
                 registerCb(dev, callback)
                 startDev(dev, 0)
-                activeDevices.append(AttachedDevice(device: dev, serviceID: sid))
+                activeDevices.append(AttachedDevice(device: dev, serviceID: sid, callback: callback))
             }
         } else {
-            logError("MTDeviceCreateList returned nil")
+            logger.error("MTDeviceCreateList returned nil")
         }
 
         if liveIOKitIDs.isSubset(of: seenFromMTList) || pendingDiscoveryRetries >= 3 {
@@ -285,13 +290,13 @@ final class MultitouchBridge {
             // Device just registered in IOKit but isn't visible in MTDeviceCreateList yet; retry shortly
             pendingDiscoveryRetries += 1
             knownIOKitServiceIDs = seenFromMTList
-            logDebug("IOKit multitouch service(s) pending readiness (\(formatServiceIDs(liveIOKitIDs.subtracting(seenFromMTList)))); retry \(pendingDiscoveryRetries)/3")
+            logger.debug("IOKit multitouch service(s) pending readiness (\(formatServiceIDs(liveIOKitIDs.subtracting(seenFromMTList)))); retry \(pendingDiscoveryRetries)/3")
             scheduleReattach(delay: 1.0, reason: "device initialization retry")
         }
 
         updateConnectedCount(activeDevices.count)
         let attachedIDs = activeDevices.map(\.serviceID).filter { $0 != 0 }
-        logInfo("Attached to \(activeDevices.count) trackpad device(s) [\(formatServiceIDs(attachedIDs))] (reason: \(reason))")
+        logger.info("Attached to \(activeDevices.count) trackpad device(s) [\(formatServiceIDs(attachedIDs))] (reason: \(reason))")
     }
 
     func checkHealth(callback: MTContactCallbackFunction, reasonPrefix: String = "health check") {
@@ -299,14 +304,14 @@ final class MultitouchBridge {
             if let getSvc = getService {
                 let svc = getSvc(entry.device)
                 if svc == 0 || IORegistryEntryInPlane(svc, kIOServicePlane) == 0 {
-                    logInfo("Attached trackpad 0x\(String(entry.serviceID, radix: 16)) is no longer in IOService plane; re-attaching")
+                    logger.info("Attached trackpad 0x\(String(entry.serviceID, radix: 16)) is no longer in IOService plane; re-attaching")
                     onBeforeReattach?()
                     attachAll(callback: callback, reason: "\(reasonPrefix): device terminated")
                     return
                 }
             }
             if let runningFn = isRunning, !runningFn(entry.device) {
-                logInfo("Attached trackpad 0x\(String(entry.serviceID, radix: 16)) stopped running; re-attaching")
+                logger.info("Attached trackpad 0x\(String(entry.serviceID, radix: 16)) stopped running; re-attaching")
                 onBeforeReattach?()
                 attachAll(callback: callback, reason: "\(reasonPrefix): device stopped")
                 return
@@ -315,20 +320,26 @@ final class MultitouchBridge {
 
         let liveIDs = queryIOKitServiceIDs()
         if liveIDs != knownIOKitServiceIDs && pendingReattachWork == nil {
-            logInfo("IOKit AppleMultitouchDevice set changed (\(formatServiceIDs(knownIOKitServiceIDs)) -> \(formatServiceIDs(liveIDs))); re-attaching")
+            logger.info("IOKit AppleMultitouchDevice set changed (\(formatServiceIDs(knownIOKitServiceIDs)) -> \(formatServiceIDs(liveIDs))); re-attaching")
             onBeforeReattach?()
             attachAll(callback: callback, reason: "\(reasonPrefix): device set changed")
         }
     }
 
     func detachAll(callback: MTContactCallbackFunction) {
+        detachDevices(notifyCount: true)
+    }
+
+    private func detachDevices(notifyCount: Bool) {
         for entry in activeDevices {
-            unregisterCb?(entry.device, callback)
+            unregisterCb?(entry.device, entry.callback)
             stopDev(entry.device)
             Unmanaged<AnyObject>.fromOpaque(entry.device).release()
         }
         activeDevices.removeAll()
-        updateConnectedCount(0)
+        if notifyCount {
+            updateConnectedCount(0)
+        }
     }
 }
 

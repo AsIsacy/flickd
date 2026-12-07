@@ -5,15 +5,18 @@ REPO="AsIsacy/flickd"
 APP_NAME="Flickd"
 BIN_NAME="flickd"
 BUNDLE_ID="com.asisacy.flickd"
-APP_DIR="/Applications/${APP_NAME}.app"
-LEGACY_APP_DIR="${HOME}/Applications/${APP_NAME}.app"
-LEGACY_PLIST="${HOME}/Library/LaunchAgents/${BUNDLE_ID}.plist"
-CONFIG_DIR="${HOME}/.config/flickd"
+APP_DIR="${FLICKD_APP_DIR:-/Applications/${APP_NAME}.app}"
+LEGACY_APP_DIR="${FLICKD_LEGACY_APP_DIR:-${HOME}/Applications/${APP_NAME}.app}"
+LEGACY_PLIST="${FLICKD_LEGACY_PLIST:-${HOME}/Library/LaunchAgents/${BUNDLE_ID}.plist}"
+CONFIG_DIR="${FLICKD_CONFIG_DIR:-${HOME}/.config/flickd}"
 CONFIG_DST="${CONFIG_DIR}/config.json"
-LOG_DIR="${HOME}/Library/Logs"
+LOG_DIR="${FLICKD_LOG_DIR:-${HOME}/Library/Logs}"
 LOG_FILE="${LOG_DIR}/flickd.log"
 
 stop_running_flickd() {
+  if [ "${FLICKD_SKIP_PKILL:-0}" = "1" ]; then
+    return 0
+  fi
   pkill -x "${BIN_NAME}" 2>/dev/null || true
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     pgrep -x "${BIN_NAME}" >/dev/null 2>&1 || return 0
@@ -32,6 +35,10 @@ cleanup_legacy_install() {
 }
 
 if [ "${1:-}" = "--uninstall" ]; then
+  if [ -x "${APP_DIR}/Contents/MacOS/${BIN_NAME}" ] \
+    && "${APP_DIR}/Contents/MacOS/${BIN_NAME}" --help 2>/dev/null | grep -q -- '--unregister-login-item'; then
+    "${APP_DIR}/Contents/MacOS/${BIN_NAME}" --unregister-login-item 2>/dev/null || true
+  fi
   stop_running_flickd
   cleanup_legacy_install
   rm -rf "${APP_DIR}"
@@ -41,7 +48,11 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
 TMP_DIR=""
-cleanup() { [ -n "${TMP_DIR}" ] && rm -rf "${TMP_DIR}"; }
+cleanup() {
+  if [ -n "${TMP_DIR}" ]; then
+    rm -rf "${TMP_DIR}"
+  fi
+}
 trap cleanup EXIT
 
 SRC_DIR=""
@@ -90,12 +101,16 @@ if [ ! -f "${CONFIG_DST}" ]; then
   else
     cat > "${CONFIG_DST}" <<'JSON'
 {
+  "gesturesEnabled": true,
   "reverseMouseScroll": true,
   "reverseMouseHorizontalScroll": false,
   "swipeFingers": 3,
   "swipeThreshold": 0.05,
   "axisDominance": 1.6,
   "maxSwipeDuration": 0.75,
+  "suppressScrollDuringSwipe": true,
+  "landingSkewWindow": 0.045,
+  "postSwipeCooldown": 0.20,
   "apps": {
     "com.google.Chrome": {
       "left":  { "key": "]", "modifiers": ["cmd", "shift"] },
@@ -118,7 +133,9 @@ else
   echo "==> Preserved existing config: ${CONFIG_DST}"
 fi
 
-open "${APP_DIR}" || true
+if [ "${FLICKD_SKIP_LAUNCH:-0}" != "1" ]; then
+  open "${APP_DIR}" || true
+fi
 
 echo ""
 echo "Installed and launched ${APP_DIR}."

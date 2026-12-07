@@ -17,3 +17,8 @@
 
 "tooltip.normal" = "Flickd — 触控板手势与鼠标滚轮";
 "tooltip.ax_missing" = "Flickd — 需要辅助功能权限（设备控制和数据访问）";
+
+"alert.login_item_failed.title" = "无法更改登录时启动设置";
+"alert.login_item_failed.message" = "macOS 未能更新 Flickd 的登录时启动设置（%@）。你也可以前往「系统设置 → 通用 → 登录项」手动管理。";
+"alert.login_item_failed.open_settings" = "打开登录项设置";
+"alert.ok" = "好";

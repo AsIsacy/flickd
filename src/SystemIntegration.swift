@@ -42,12 +42,14 @@ public final class SMAppServiceLoginItemController: LoginItemControlling {
             return .enabled
         case .requiresApproval:
             return .requiresApproval
-        case .notRegistered:
+        case .notRegistered, .notFound:
+            // macOS returns `.notFound` (BTMErrorDomain -95 "record not found") for a valid `.app`
+            // bundle before `SMAppService.mainApp.register()` has ever been called. Treat it as
+            // `.notRegistered` so users can register it; unbundled CLI runs are guarded separately
+            // by `isAppBundleProvider()`.
             return .notRegistered
-        case .notFound:
-            return .notFound
         @unknown default:
-            return .notFound
+            return .notRegistered
         }
     }
 
@@ -55,13 +57,14 @@ public final class SMAppServiceLoginItemController: LoginItemControlling {
         bundleURL: URL = Bundle.main.bundleURL,
         workspace: WorkspaceOpening = SystemWorkspaceOpener()
     ) {
+        let isBundle = { bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame }
         self.init(
-            isAppBundle: { bundleURL.pathExtension == "app" },
+            isAppBundle: isBundle,
             statusProvider: { SMAppServiceLoginItemController.mapStatus(SMAppService.mainApp.status) },
             register: { try SMAppService.mainApp.register() },
             unregister: { try SMAppService.mainApp.unregister() },
             openSystemSettings: {
-                guard bundleURL.pathExtension == "app" else { return false }
+                guard isBundle() else { return false }
                 SMAppService.openSystemSettingsLoginItems()
                 return true
             },
@@ -101,13 +104,21 @@ public final class SMAppServiceLoginItemController: LoginItemControlling {
             do {
                 try registerHandler()
             } catch {
-                if status == .requiresApproval {
-                    return .requiresApproval
+                let current = status
+                if current == .requiresApproval || current == .enabled {
+                    return current
                 }
                 throw error
             }
         } else {
-            try unregisterHandler()
+            do {
+                try unregisterHandler()
+            } catch {
+                if status == .notRegistered {
+                    return .notRegistered
+                }
+                throw error
+            }
         }
         return status
     }
@@ -165,13 +176,23 @@ public final class SystemAccessibilityController: AccessibilityControlling {
 
 public final class InstanceLock {
     public static var defaultLockPath: String {
+        if let override = ProcessInfo.processInfo.environment["FLICKD_LOCK_PATH"], !override.isEmpty {
+            return override
+        }
         if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             return appSupport.appendingPathComponent("flickd/instance.lock").path
         }
         return (NSHomeDirectory() as NSString).appendingPathComponent(".config/flickd/instance.lock")
     }
 
+    public enum AcquireResult: Equatable {
+        case acquired
+        case alreadyRunning
+        case failed(String)
+    }
+
     public let lockPath: String
+    private let logger: Logger
     private var fd: Int32 = -1
     private var lock = os_unfair_lock()
 
@@ -181,17 +202,23 @@ public final class InstanceLock {
         return fd >= 0
     }
 
-    public init(lockPath: String = InstanceLock.defaultLockPath) {
+    public init(lockPath: String = InstanceLock.defaultLockPath, logger: Logger = .shared) {
         self.lockPath = lockPath
+        self.logger = logger
     }
 
     @discardableResult
     public func acquire() -> Bool {
+        acquireWithResult() == .acquired
+    }
+
+    @discardableResult
+    public func acquireWithResult() -> AcquireResult {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
 
         if fd >= 0 {
-            return true
+            return .acquired
         }
 
         let dir = (lockPath as NSString).deletingLastPathComponent
@@ -199,20 +226,29 @@ public final class InstanceLock {
             do {
                 try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
             } catch {
-                logError("Failed to create lock directory \(dir): \(error)")
-                return false
+                let msg = "Failed to create lock directory \(dir): \(error)"
+                logger.error(msg)
+                return .failed(msg)
             }
         }
 
-        let opened = Darwin.open(lockPath, O_CREAT | O_RDWR, 0o600)
+        let opened = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard opened >= 0 else {
-            logError("Failed to open instance lock \(lockPath): errno=\(errno)")
-            return false
+            let err = errno
+            let msg = "Failed to open instance lock \(lockPath): errno=\(err)"
+            logger.error(msg)
+            return .failed(msg)
         }
 
         if flock(opened, LOCK_EX | LOCK_NB) != 0 {
+            let err = errno
             Darwin.close(opened)
-            return false
+            if err == EWOULDBLOCK || err == EAGAIN {
+                return .alreadyRunning
+            }
+            let msg = "Failed to lock \(lockPath): errno=\(err)"
+            logger.error(msg)
+            return .failed(msg)
         }
 
         _ = Darwin.ftruncate(opened, 0)
@@ -228,7 +264,7 @@ public final class InstanceLock {
         }
 
         fd = opened
-        return true
+        return .acquired
     }
 
     public func release() {
@@ -255,7 +291,12 @@ private let reopenDarwinNotificationCallback: CFNotificationCallback = { _, obse
 }
 
 public final class ReopenNotifier {
-    public static let defaultNotificationName = "com.asisacy.flickd.reopen"
+    public static var defaultNotificationName: String {
+        if let override = ProcessInfo.processInfo.environment["FLICKD_REOPEN_NOTIFICATION"], !override.isEmpty {
+            return override
+        }
+        return "com.asisacy.flickd.reopen"
+    }
 
     public let notificationName: String
     private var handler: (() -> Void)?

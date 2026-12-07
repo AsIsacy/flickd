@@ -20,6 +20,7 @@ public final class FlickdEngine: FlickdEngineControlling {
     private var activeAppGestures: CompiledAppGestures? = nil
 
     // Single source of truth in GestureFilter.swift (zero heap allocations in touch callback)
+    private var activeTouchDevice: MTDeviceRef? = nil
     private var swipeState = SwipeRecognizerState()
     private var scrollFilter = ScrollGestureFilterState()
 
@@ -63,16 +64,27 @@ public final class FlickdEngine: FlickdEngineControlling {
         logger.logFilePath
     }
 
+    private let shortcutPoster: ((CompiledShortcut) -> Void)?
+    private let scrollEventPoster: ((CGEvent) -> Void)?
+    private let hasTrackpadProvider: (() -> Bool)?
+    var multitouchBridgeFactory: (Logger) -> MultitouchBridge? = { MultitouchBridge(logger: $0) }
+
     public init(
-        configStore: ConfigStore = ConfigStore(filePath: configPath),
+        configStore: ConfigStore? = nil,
         logger: Logger = .shared,
         loginItem: LoginItemControlling? = nil,
-        accessibility: AccessibilityControlling? = nil
+        accessibility: AccessibilityControlling? = nil,
+        shortcutPoster: ((CompiledShortcut) -> Void)? = nil,
+        scrollEventPoster: ((CGEvent) -> Void)? = nil,
+        hasTrackpadProvider: (() -> Bool)? = nil
     ) {
-        self.configStore = configStore
+        self.configStore = configStore ?? ConfigStore(filePath: configPath, logger: logger)
         self.logger = logger
         self.loginItem = loginItem
         self.accessibility = accessibility
+        self.shortcutPoster = shortcutPoster
+        self.scrollEventPoster = scrollEventPoster
+        self.hasTrackpadProvider = hasTrackpadProvider
     }
 
     @inline(__always)
@@ -84,12 +96,13 @@ public final class FlickdEngine: FlickdEngineControlling {
 
     public func loadConfig() {
         let cfg = configStore.load()
-        let compiled = compileConfig(cfg)
+        let compiled = compileConfig(cfg, logger: logger)
 
         os_unfair_lock_lock(&lock)
         currentConfig = cfg
         runtimeConfig = compiled
         activeAppGestures = compiled.apps[frontmostBundleID]
+        activeTouchDevice = nil
         swipeState.reset()
         let shouldDiscard = scrollFilter.reset()
         os_unfair_lock_unlock(&lock)
@@ -108,43 +121,70 @@ public final class FlickdEngine: FlickdEngineControlling {
 
     public func setGesturesEnabled(_ enabled: Bool) {
         os_unfair_lock_lock(&lock)
-        currentConfig.gesturesEnabled = enabled
-        runtimeConfig = compileConfig(currentConfig)
-        activeAppGestures = runtimeConfig.apps[frontmostBundleID]
+        let fallback = currentConfig
+        os_unfair_lock_unlock(&lock)
+
+        let (updatedCfg, _) = configStore.update(fallback: fallback) { cfg in
+            cfg.gesturesEnabled = enabled
+        }
+        let compiled = compileConfig(updatedCfg, logger: logger)
+
+        os_unfair_lock_lock(&lock)
+        currentConfig = updatedCfg
+        runtimeConfig = compiled
+        activeAppGestures = compiled.apps[frontmostBundleID]
         var shouldDiscard = false
-        if !runtimeConfig.gesturesEnabled {
+        if !compiled.gesturesEnabled {
+            activeTouchDevice = nil
             swipeState.reset()
             shouldDiscard = scrollFilter.reset()
         }
-        let cfgToSave = currentConfig
         os_unfair_lock_unlock(&lock)
 
         if shouldDiscard {
             scheduleDiscardHoldbackOnMain()
         }
-        _ = configStore.save(cfgToSave)
         logger.info("Set gesturesEnabled=\(enabled)")
         refreshStatus()
     }
 
     public func setReverseMouseScroll(_ enabled: Bool) {
         os_unfair_lock_lock(&lock)
-        currentConfig.reverseMouseScroll = enabled
-        runtimeConfig = compileConfig(currentConfig)
-        let cfgToSave = currentConfig
+        let fallback = currentConfig
         os_unfair_lock_unlock(&lock)
 
-        _ = configStore.save(cfgToSave)
+        let (updatedCfg, _) = configStore.update(fallback: fallback) { cfg in
+            cfg.reverseMouseScroll = enabled
+        }
+        let compiled = compileConfig(updatedCfg, logger: logger)
+
+        os_unfair_lock_lock(&lock)
+        currentConfig = updatedCfg
+        runtimeConfig = compiled
+        activeAppGestures = compiled.apps[frontmostBundleID]
+        os_unfair_lock_unlock(&lock)
+
         logger.info("Set reverseMouseScroll=\(enabled)")
         refreshStatus()
     }
 
+    private func snapshotBridge() -> MultitouchBridge? {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return mtBridge
+    }
+
     public func refreshStatus() {
+        refreshStatus(includeLoginItem: true)
+    }
+
+    private func refreshStatus(includeLoginItem: Bool) {
         let trusted = accessibility?.isTrusted() ?? AXIsProcessTrusted()
-        let trackpadCount = mtBridge?.connectedDeviceCount ?? 0
-        let loginStatus = loginItem?.status ?? .notFound
+        let queriedLoginStatus: LoginItemStatus? = includeLoginItem ? (loginItem?.status ?? .notFound) : nil
 
         os_unfair_lock_lock(&lock)
+        let trackpadCount = mtBridge?.connectedDeviceCount ?? 0
+        let loginStatus = queriedLoginStatus ?? _currentStatus.loginItemStatus
         let snapshot = EngineStatusSnapshot(
             isRunning: isRunning,
             accessibilityTrusted: trusted,
@@ -186,6 +226,7 @@ public final class FlickdEngine: FlickdEngineControlling {
         os_unfair_lock_lock(&lock)
         frontmostBundleID = bid
         activeAppGestures = runtimeConfig.apps[bid]
+        activeTouchDevice = nil
         swipeState.reset()
         let shouldDiscard = scrollFilter.reset()
         let isActive = (activeAppGestures != nil)
@@ -205,6 +246,7 @@ public final class FlickdEngine: FlickdEngineControlling {
         if drifted {
             frontmostBundleID = current
             activeAppGestures = runtimeConfig.apps[current]
+            activeTouchDevice = nil
             swipeState.reset()
             shouldDiscard = scrollFilter.reset()
         }
@@ -221,6 +263,7 @@ public final class FlickdEngine: FlickdEngineControlling {
 
     public func resetSwipeState() {
         os_unfair_lock_lock(&lock)
+        activeTouchDevice = nil
         swipeState.reset()
         let shouldDiscard = scrollFilter.reset()
         os_unfair_lock_unlock(&lock)
@@ -232,7 +275,7 @@ public final class FlickdEngine: FlickdEngineControlling {
 
     // MARK: - Multitouch Hot Path (Zero Heap Allocation)
 
-    func handleTouchFrame(touches: UnsafeMutablePointer<MTTouch>?, count: Int32, timestamp: Double) {
+    func handleTouchFrame(device: MTDeviceRef? = nil, touches: UnsafeMutablePointer<MTTouch>?, count: Int32, timestamp: Double) {
         var active = ActiveTouchBuffer()
         if let ptr = touches, count > 0 {
             let makeTouch = Int32(MTTouchStateMakeTouch.rawValue)
@@ -252,6 +295,22 @@ public final class FlickdEngine: FlickdEngineControlling {
         let now = monotonicSeconds()
 
         os_unfair_lock_lock(&lock)
+        if let dev = device {
+            if let activeDev = activeTouchDevice, activeDev != dev {
+                // Ignore idle 0-touch keepalives or concurrent grazes from a second trackpad
+                // while another trackpad owns the active gesture.
+                os_unfair_lock_unlock(&lock)
+                return
+            }
+            if active.count > 0 {
+                activeTouchDevice = dev
+            } else {
+                activeTouchDevice = nil
+            }
+        } else if active.count == 0 {
+            activeTouchDevice = nil
+        }
+
         let cfg = runtimeConfig
         let appGestures = activeAppGestures
         let filterEnabled = cfg.gesturesEnabled
@@ -311,6 +370,10 @@ public final class FlickdEngine: FlickdEngineControlling {
     // MARK: - Synthetic Event Emission & Holdback Buffer (Main Thread Only)
 
     private func postShortcut(_ sc: CompiledShortcut) {
+        if let poster = shortcutPoster {
+            poster(sc)
+            return
+        }
         let src = CGEventSource(stateID: .hidSystemState)
         guard
             let down = CGEvent(keyboardEventSource: src, virtualKey: sc.keyCode, keyDown: true),
@@ -320,6 +383,25 @@ public final class FlickdEngine: FlickdEngineControlling {
         up.flags = sc.flags
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
+    }
+
+    private func tagBypassEvent(_ ev: CGEvent) {
+        // CGEvent.copy() can ignore setIntegerValueField(.eventSourceUserData) when the original
+        // event already had source userData stamped; attaching a fresh tagged CGEventSource first
+        // guarantees flickdBypassTag sticks so re-posted events never re-enter holdback.
+        if let src = CGEventSource(stateID: .hidSystemState) {
+            src.userData = flickdBypassTag
+            ev.setSource(src)
+        }
+        ev.setIntegerValueField(.eventSourceUserData, value: flickdBypassTag)
+    }
+
+    private func emitScrollEvent(_ ev: CGEvent) {
+        if let poster = scrollEventPoster {
+            poster(ev)
+        } else {
+            ev.post(tap: .cgSessionEventTap)
+        }
     }
 
     private func postCancelledScrollEvent(at location: CGPoint) {
@@ -345,8 +427,8 @@ public final class FlickdEngine: FlickdEngineControlling {
         ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: 0)
         ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: 0)
         ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis3, value: 0)
-        ev.setIntegerValueField(.eventSourceUserData, value: flickdBypassTag)
-        ev.post(tap: .cgSessionEventTap)
+        tagBypassEvent(ev)
+        emitScrollEvent(ev)
         logger.debug("Emitted synthetic kCGScrollPhaseCancelled at (\(Int(location.x)), \(Int(location.y)))")
     }
 
@@ -390,25 +472,34 @@ public final class FlickdEngine: FlickdEngineControlling {
         let events = holdbackBuffer
         holdbackBuffer.removeAll(keepingCapacity: true)
         for ev in events {
-            ev.setIntegerValueField(.eventSourceUserData, value: flickdBypassTag)
-            ev.post(tap: .cgSessionEventTap)
+            tagBypassEvent(ev)
+            emitScrollEvent(ev)
         }
     }
 
-    private func flushHoldbackImmediatelyOnMain() {
+    private func flushHoldbackImmediatelyOnMain(trailingEvent: CGEvent) -> Bool {
         holdbackWorkItem?.cancel()
         holdbackWorkItem = nil
-        let events = holdbackBuffer
+        var events = holdbackBuffer
         holdbackBuffer.removeAll(keepingCapacity: true)
-        for ev in events {
-            ev.setIntegerValueField(.eventSourceUserData, value: flickdBypassTag)
-            ev.post(tap: .cgSessionEventTap)
+        let trailingCopy = trailingEvent.copy()
+        if let trailingCopy = trailingCopy {
+            events.append(trailingCopy)
         }
+        for ev in events {
+            tagBypassEvent(ev)
+            emitScrollEvent(ev)
+        }
+        return trailingCopy != nil
     }
 
     // MARK: - CGEventTap Scroll Handler (Main RunLoop)
 
     func handleScrollEvent(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        handleScrollEvent(type: type, event: event)
+    }
+
+    func handleScrollEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = scrollTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
@@ -437,9 +528,20 @@ public final class FlickdEngine: FlickdEngineControlling {
                 timestamp: monotonicSeconds()
             )
 
+            let providerTrackpadHardware = hasTrackpadProvider?()
+
             os_unfair_lock_lock(&lock)
+            let hasTrackpadHardware: Bool
+            if let provided = providerTrackpadHardware {
+                hasTrackpadHardware = provided
+            } else if let bridge = mtBridge {
+                hasTrackpadHardware = bridge.connectedDeviceCount > 0
+            } else {
+                hasTrackpadHardware = !isRunning
+            }
             let cfg = runtimeConfig
-            let filterEnabled = cfg.gesturesEnabled
+            let filterEnabled = hasTrackpadHardware
+                && cfg.gesturesEnabled
                 && cfg.suppressScrollDuringSwipe
                 && cfg.swipeFingers >= 3
                 && activeAppGestures != nil
@@ -474,7 +576,11 @@ public final class FlickdEngine: FlickdEngineControlling {
                 }
                 return nil
             case .flushAndPassThrough:
-                flushHoldbackImmediatelyOnMain()
+                // Post buffered events + trailing Ended/Cancelled together in strict FIFO order
+                // so the trailing event cannot overtake just-posted buffered events in WindowServer.
+                if flushHoldbackImmediatelyOnMain(trailingEvent: event) {
+                    return nil
+                }
                 return Unmanaged.passUnretained(event)
             }
         }
@@ -543,13 +649,14 @@ public final class FlickdEngine: FlickdEngineControlling {
         }
 
         let mask = CGEventMask(1 << CGEventType.scrollWheel.rawValue)
+        let refCon = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
             eventsOfInterest: mask,
             callback: engineScrollTapCallback,
-            userInfo: nil
+            userInfo: refCon
         ) else {
             logger.error("Failed to create CGEventTap even though AXIsProcessTrusted() == true")
             return
@@ -574,12 +681,20 @@ public final class FlickdEngine: FlickdEngineControlling {
         loginItem: LoginItemControlling? = nil,
         accessibility: AccessibilityControlling? = nil
     ) {
+        os_unfair_lock_lock(&lock)
+        if isRunning {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        isRunning = true
+        os_unfair_lock_unlock(&lock)
+
         if let overrideConfigPath = overrideConfigPath {
             if overrideConfigPath != configStore.filePath {
-                configStore = ConfigStore(filePath: overrideConfigPath)
+                configStore = ConfigStore(filePath: overrideConfigPath, logger: logger)
             }
         } else if self === FlickdEngine.shared && configPath != configStore.filePath {
-            configStore = ConfigStore(filePath: configPath)
+            configStore = ConfigStore(filePath: configPath, logger: logger)
         }
         if let loginItem = loginItem {
             self.loginItem = loginItem
@@ -596,10 +711,6 @@ public final class FlickdEngine: FlickdEngineControlling {
                 _ = AXIsProcessTrustedWithOptions(opts)
             }
         }
-
-        os_unfair_lock_lock(&lock)
-        isRunning = true
-        os_unfair_lock_unlock(&lock)
 
         loadConfig()
         updateFrontmostApp(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
@@ -629,11 +740,11 @@ public final class FlickdEngine: FlickdEngineControlling {
                 self.logger.info("System woke from sleep; re-attaching trackpad & verifying scroll tap")
                 self.resetSwipeState()
                 self.syncFrontmostAppIfNeeded()
-                self.mtBridge?.attachAll(callback: engineTouchFrameCallback, reason: "system wake")
+                self.snapshotBridge()?.attachAll(callback: engineTouchFrameCallback, reason: "system wake")
                 self.ensureScrollTap()
                 self.refreshStatus()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                    self?.mtBridge?.checkHealth(callback: engineTouchFrameCallback, reasonPrefix: "post-wake")
+                    self?.snapshotBridge()?.checkHealth(callback: engineTouchFrameCallback, reasonPrefix: "post-wake")
                     self?.refreshStatus()
                 }
             }
@@ -646,7 +757,7 @@ public final class FlickdEngine: FlickdEngineControlling {
                 self.logger.debug("Screens woke; verifying trackpad, frontmost app & scroll tap")
                 self.resetSwipeState()
                 self.syncFrontmostAppIfNeeded()
-                self.mtBridge?.checkHealth(callback: engineTouchFrameCallback, reasonPrefix: "screen wake")
+                self.snapshotBridge()?.checkHealth(callback: engineTouchFrameCallback, reasonPrefix: "screen wake")
                 self.ensureScrollTap()
                 self.refreshStatus()
             }
@@ -659,23 +770,25 @@ public final class FlickdEngine: FlickdEngineControlling {
                 self.logger.info("GUI session became active; re-attaching trackpad & verifying scroll tap")
                 self.resetSwipeState()
                 self.syncFrontmostAppIfNeeded()
-                self.mtBridge?.attachAll(callback: engineTouchFrameCallback, reason: "session became active")
+                self.snapshotBridge()?.attachAll(callback: engineTouchFrameCallback, reason: "session became active")
                 self.ensureScrollTap()
                 self.refreshStatus()
             }
         )
 
         // Attach multitouch trackpad bridge & monitor IOKit device hotplug/re-enumeration
-        let bridge = MultitouchBridge()
+        let bridge = multitouchBridgeFactory(logger)
         bridge?.onBeforeReattach = { [weak self] in
             self?.resetSwipeState()
         }
         bridge?.onDevicesChanged = { [weak self] _ in
             self?.refreshStatus()
         }
+        os_unfair_lock_lock(&lock)
         mtBridge = bridge
-        mtBridge?.startDeviceMonitoring(callback: engineTouchFrameCallback)
-        mtBridge?.attachAll(callback: engineTouchFrameCallback, reason: "startup")
+        os_unfair_lock_unlock(&lock)
+        bridge?.startDeviceMonitoring(callback: engineTouchFrameCallback)
+        bridge?.attachAll(callback: engineTouchFrameCallback, reason: "startup")
 
         // Start scroll wheel CGEventTap and run lightweight periodic health check (tap + trackpad + frontmost app)
         ensureScrollTap()
@@ -683,8 +796,8 @@ public final class FlickdEngine: FlickdEngineControlling {
             guard let self = self else { return }
             self.ensureScrollTap()
             self.syncFrontmostAppIfNeeded()
-            self.mtBridge?.checkHealth(callback: engineTouchFrameCallback)
-            self.refreshStatus()
+            self.snapshotBridge()?.checkHealth(callback: engineTouchFrameCallback)
+            self.refreshStatus(includeLoginItem: false)
         }
         RunLoop.main.add(timer, forMode: .common)
         healthTimer = timer
@@ -722,9 +835,20 @@ public final class FlickdEngine: FlickdEngineControlling {
         holdbackWorkItem = nil
         holdbackBuffer.removeAll()
 
-        mtBridge?.stopDeviceMonitoring()
-        mtBridge?.detachAll(callback: engineTouchFrameCallback)
+        os_unfair_lock_lock(&lock)
+        let wasRunning = isRunning
+        isRunning = false
+        let bridgeToStop = mtBridge
         mtBridge = nil
+        activeTouchDevice = nil
+        swipeState.reset()
+        _ = scrollFilter.reset()
+        os_unfair_lock_unlock(&lock)
+
+        bridgeToStop?.onBeforeReattach = nil
+        bridgeToStop?.onDevicesChanged = nil
+        bridgeToStop?.stopDeviceMonitoring()
+        bridgeToStop?.detachAll(callback: engineTouchFrameCallback)
 
         if let tap = scrollTap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -736,25 +860,28 @@ public final class FlickdEngine: FlickdEngineControlling {
         scrollTap = nil
         scrollTapSource = nil
         tapActive = false
-
-        os_unfair_lock_lock(&lock)
-        isRunning = false
-        swipeState.reset()
-        _ = scrollFilter.reset()
-        os_unfair_lock_unlock(&lock)
+        loggedMissingAX = false
 
         refreshStatus()
-        logger.info("flickd shut down cleanly")
+        if wasRunning {
+            logger.info("flickd shut down cleanly")
+        }
     }
 }
 
 // MARK: - C Callbacks
 
-let engineTouchFrameCallback: MTContactCallbackFunction = { _, touches, count, timestamp, _ in
-    FlickdEngine.shared.handleTouchFrame(touches: touches, count: count, timestamp: timestamp)
+let engineTouchFrameCallback: MTContactCallbackFunction = { device, touches, count, timestamp, _ in
+    FlickdEngine.shared.handleTouchFrame(device: device, touches: touches, count: count, timestamp: timestamp)
     return 0
 }
 
-let engineScrollTapCallback: CGEventTapCallBack = { proxy, type, event, _ in
-    return FlickdEngine.shared.handleScrollEvent(proxy: proxy, type: type, event: event)
+let engineScrollTapCallback: CGEventTapCallBack = { proxy, type, event, userInfo in
+    let engine: FlickdEngine
+    if let userInfo = userInfo {
+        engine = Unmanaged<FlickdEngine>.fromOpaque(userInfo).takeUnretainedValue()
+    } else {
+        engine = FlickdEngine.shared
+    }
+    return engine.handleScrollEvent(proxy: proxy, type: type, event: event)
 }

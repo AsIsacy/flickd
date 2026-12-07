@@ -408,7 +408,15 @@ public struct ScrollGestureFilterState: Equatable {
         landingSkewWindow: Double
     ) -> ScrollFilterDecision {
         // Discrete mouse wheel events and Flickd-injected events always bypass immediately.
-        if !input.isContinuous || input.userData == flickdBypassTag || !filterEnabled {
+        if !input.isContinuous || input.userData == flickdBypassTag {
+            return .passThrough
+        }
+
+        if !filterEnabled {
+            if isHoldingBack {
+                _ = reset()
+                return .flushAndPassThrough
+            }
             return .passThrough
         }
 
@@ -467,8 +475,8 @@ public struct ScrollGestureFilterState: Equatable {
             }
         }
 
-        let isFreshStart = (input.scrollPhase == .mayBegin || input.scrollPhase == .began)
-            || (input.scrollPhase == .changed && !hasForwardedActiveScrollInCycle)
+        let isFreshStart = (input.scrollPhase == .mayBegin)
+            || ((input.scrollPhase == .began || input.scrollPhase == .changed) && !hasForwardedActiveScrollInCycle)
 
         if landingSkewWindow > 0 && isFreshStart {
             hasForwardedActiveScrollInCycle = false

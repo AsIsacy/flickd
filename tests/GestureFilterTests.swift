@@ -202,6 +202,10 @@ private final class GestureSimulationHarness {
         ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: 0)
         ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: 0)
         ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis3, value: 0)
+        if let tagSrc = CGEventSource(stateID: .hidSystemState) {
+            tagSrc.userData = flickdBypassTag
+            ev.setSource(tagSrc)
+        }
         ev.setIntegerValueField(.eventSourceUserData, value: flickdBypassTag)
         return ev
     }
@@ -213,6 +217,9 @@ public enum GestureFilterTests {
     public static func register(in runner: TestRunner) {
         runner.register("GestureFilterTests.normalTwoFingerSwipeFlushesInOrderAndPassesThrough") {
             try testNormalTwoFingerSwipe()
+        }
+        runner.register("GestureFilterTests.restedTwoFingersMayBeginFlushThenBeganPassesThroughAndLateThirdFingerCancels") {
+            try testMayBeginFlushThenBeganPassesThroughAndCancels()
         }
         runner.register("GestureFilterTests.fastTwoFingerFlickFlushesImmediatelyOnEnded") {
             try testFastTwoFingerFlickUnder45ms()
@@ -309,6 +316,43 @@ public enum GestureFilterTests {
         try assertEqual(h.emittedCancelledEvents.count, 0)
 
         h.sendTouches([], timestamp: 1.100)
+    }
+
+    // 1b. Resting 2 fingers >45ms (MayBegin flushes) then sliding (Began) must NOT double-holdback or lose cancel state
+    private static func testMayBeginFlushThenBeganPassesThroughAndCancels() throws {
+        let h = GestureSimulationHarness()
+        let loc1 = CGPoint(x: 320, y: 240)
+        let loc2 = CGPoint(x: 345, y: 255)
+
+        h.sendTouches([
+            FingerAnchor(fingerID: 1, x: 0.40, y: 0.50),
+            FingerAnchor(fingerID: 2, x: 0.50, y: 0.50),
+        ], timestamp: 1.500)
+
+        let dMayBegin = h.sendScroll(ScrollEventInput(isContinuous: true, scrollPhase: .mayBegin, momentumPhase: .none, location: loc1, timestamp: 1.502))
+        guard case let .holdBack(cycleID, _, true) = dMayBegin else {
+            try failTest("Expected mayBegin to start holdback, got \(dMayBegin)")
+        }
+
+        // User pauses >45ms with 2 fingers resting -> MayBegin flushes to browser
+        try assertTrue(h.triggerScheduledFlush(expectedCycleID: cycleID))
+        try assertTrue(h.scrollFilter.hasForwardedActiveScrollInCycle)
+        try assertEqual(h.forwardedScrollEvents.map(\.scrollPhase), [.mayBegin])
+
+        // At +60ms, user starts moving -> Began arrives and MUST pass through directly (no second 45ms stall)
+        let dBegan = h.sendScroll(ScrollEventInput(isContinuous: true, scrollPhase: .began, momentumPhase: .none, location: loc2, timestamp: 1.562))
+        try assertEqual(dBegan, .passThrough, "Began after already-flushed MayBegin must pass through immediately without double holdback")
+        try assertFalse(h.scrollFilter.isHoldingBack)
+        try assertTrue(h.scrollFilter.hasForwardedActiveScrollInCycle)
+
+        // If a 3rd finger then lands at +75ms, synthetic kCGScrollPhaseCancelled MUST still be emitted
+        h.sendTouches([
+            FingerAnchor(fingerID: 1, x: 0.42, y: 0.50),
+            FingerAnchor(fingerID: 2, x: 0.52, y: 0.50),
+            FingerAnchor(fingerID: 3, x: 0.62, y: 0.50),
+        ], timestamp: 1.577)
+        try assertEqual(h.emittedCancelledEvents.count, 1, "Late 3rd finger after flushed MayBegin + Began must emit kCGScrollPhaseCancelled")
+        try assertEqual(h.emittedCancelledEvents[0].location, loc2)
     }
 
     // 2. Fast <45 ms 2-finger flick
@@ -661,6 +705,21 @@ public enum GestureFilterTests {
 
         let dPass = h.sendScroll(ScrollEventInput(isContinuous: true, scrollPhase: .began, momentumPhase: .none, timestamp: 9.020))
         try assertEqual(dPass, .passThrough)
+
+        // If filterEnabled flips false mid-holdback WITHOUT an intervening touch frame,
+        // processScrollEvent must flush buffered + current events in FIFO order and invalidate the stale timer.
+        let hFlip = GestureSimulationHarness()
+        let dFlipHold = hFlip.sendScroll(ScrollEventInput(isContinuous: true, scrollPhase: .mayBegin, momentumPhase: .none, timestamp: 9.030))
+        guard case .holdBack(let oldCycle, _, true) = dFlipHold else {
+            try failTest("Expected holdback start before mid-holdback disable")
+        }
+        try assertTrue(hFlip.scrollFilter.isHoldingBack)
+        hFlip.filterEnabled = false
+        let dFlipFlush = hFlip.sendScroll(ScrollEventInput(isContinuous: true, scrollPhase: .began, momentumPhase: .none, timestamp: 9.040))
+        try assertEqual(dFlipFlush, .flushAndPassThrough, "Disabling filter mid-holdback must flush buffered + current scroll in FIFO order")
+        try assertFalse(hFlip.scrollFilter.isHoldingBack)
+        try assertEqual(hFlip.forwardedScrollEvents.map(\.scrollPhase), [.mayBegin, .began])
+        try assertFalse(hFlip.scrollFilter.completeHoldbackFlush(expectedCycleID: oldCycle), "Old holdback cycle timer must be invalidated")
 
         // When landingSkewWindow == 0, holdback is bypassed, but late 3rd finger still emits cancel & drops remaining scroll
         let hZero = GestureSimulationHarness()

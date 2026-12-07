@@ -9,6 +9,8 @@ private struct CLIOptions {
     var promptAccessibility = false
     var customConfigPath: String? = nil
     var showHelp = false
+    var unregisterLoginItem = false
+    var parseError: String? = nil
 }
 
 private func parseCLIOptions() -> CLIOptions {
@@ -23,9 +25,17 @@ private func parseCLIOptions() -> CLIOptions {
         case "--prompt-accessibility":
             options.promptAccessibility = true
         case "--config", "-c":
-            if let path = args.popFirst() {
-                options.customConfigPath = path
+            let knownFlags: Set<String> = [
+                "--headless", "--debug", "-d", "--prompt-accessibility",
+                "--config", "-c", "--unregister-login-item", "--help", "-h",
+            ]
+            guard let path = args.popFirst(), !path.isEmpty, !knownFlags.contains(path) else {
+                options.parseError = "Missing path argument for \(arg)"
+                return options
             }
+            options.customConfigPath = path
+        case "--unregister-login-item":
+            options.unregisterLoginItem = true
         case "--help", "-h":
             options.showHelp = true
         default:
@@ -39,12 +49,13 @@ private func printUsage() {
     print("""
     flickd - Ultra-lightweight macOS 3-finger swipe & mouse scroll-reverser
 
-    Usage: flickd [--headless] [--debug] [--prompt-accessibility] [--config <path>] [--help]
-      --headless              Run in background without a menu bar icon
-      -d, --debug             Enable verbose debug logging
-      --prompt-accessibility  Prompt for Accessibility permission on startup
-      -c, --config <path>     Use a custom config file (default: ~/.config/flickd/config.json)
-      -h, --help              Show this help message and exit
+    Usage: flickd [--headless] [--debug] [--prompt-accessibility] [--config <path>] [--unregister-login-item] [--help]
+      --headless               Run in background without a menu bar icon
+      -d, --debug              Enable verbose debug logging
+      --prompt-accessibility   Prompt for Accessibility permission on startup
+      -c, --config <path>      Use a custom config file (default: ~/.config/flickd/config.json)
+      --unregister-login-item  Unregister SMAppService Launch at Login and exit
+      -h, --help               Show this help message and exit
 
     Config: ~/.config/flickd/config.json (send SIGHUP to reload)
     Logs:   ~/Library/Logs/flickd.log
@@ -95,17 +106,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         installTerminationSignalHandlers()
 
-        if !headless {
-            ensureStatusBarController()
-            statusBarController?.showStatusItem()
-        }
-
         engine.start(
             promptAccessibility: promptAccessibility,
             configPath: customConfigPath,
             loginItem: loginItem,
             accessibility: accessibility
         )
+
+        if !headless {
+            ensureStatusBarController()
+            statusBarController?.showStatusItem()
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -145,7 +156,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func onReopenWakeup() {
         let wakeup = {
+            logInfo("Received reopen wakeup; showing menu bar icon")
             NSApp.setActivationPolicy(.accessory)
+            self.engine.refreshStatus()
             self.ensureStatusBarController()
             self.statusBarController?.showStatusItem()
         }
@@ -173,9 +186,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 private let cliOptions = parseCLIOptions()
 
+if let err = cliOptions.parseError {
+    fputs("Error: \(err)\n", stderr)
+    printUsage()
+    exit(2)
+}
+
 if cliOptions.showHelp {
     printUsage()
     exit(0)
+}
+
+if cliOptions.unregisterLoginItem {
+    let controller = SMAppServiceLoginItemController()
+    do {
+        _ = try controller.setEnabled(false)
+        exit(0)
+    } catch {
+        fputs("Failed to unregister Launch at Login: \(error)\n", stderr)
+        exit(1)
+    }
 }
 
 if cliOptions.debug {
@@ -187,7 +217,10 @@ if let customPath = cliOptions.customConfigPath {
 }
 
 private let instanceLock = InstanceLock()
-guard instanceLock.acquire() else {
+switch instanceLock.acquireWithResult() {
+case .acquired:
+    break
+case .alreadyRunning:
     if cliOptions.headless {
         logInfo("Another flickd instance is already running; exiting.")
     } else {
@@ -195,6 +228,9 @@ guard instanceLock.acquire() else {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
     }
     exit(0)
+case .failed(let reason):
+    fputs("Error: \(reason)\n", stderr)
+    exit(1)
 }
 
 private let app = NSApplication.shared

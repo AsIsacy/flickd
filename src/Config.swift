@@ -1,5 +1,7 @@
 import CoreGraphics
+import Darwin
 import Foundation
+import os
 
 // MARK: - Configuration Models
 
@@ -198,10 +200,10 @@ public let keyCodeTable: [String: CGKeyCode] = [
     "left": 123, "right": 124, "down": 125, "up": 126,
 ]
 
-public func compileShortcut(_ spec: ShortcutSpec?) -> CompiledShortcut? {
+public func compileShortcut(_ spec: ShortcutSpec?, logger: Logger = .shared) -> CompiledShortcut? {
     guard let spec = spec else { return nil }
     guard let code = keyCodeTable[spec.key.lowercased()] else {
-        logError("Unknown key name in config: \(spec.key)")
+        logger.error("Unknown key name in config: \(spec.key)")
         return nil
     }
     var flags: CGEventFlags = []
@@ -221,20 +223,26 @@ public func compileShortcut(_ spec: ShortcutSpec?) -> CompiledShortcut? {
             flags.insert(.maskControl)
             symbols += "⌃"
         default:
-            logError("Unknown modifier in config: \(m)")
+            logger.error("Unknown modifier in config: \(m)")
         }
     }
     return CompiledShortcut(keyCode: code, flags: flags, label: "\(symbols)\(spec.key.uppercased())")
 }
 
-public func compileConfig(_ cfg: Config) -> RuntimeConfig {
+private func sanitizeDouble(_ value: Double, minimum: Double, maximum: Double, fallback: Double) -> Double {
+    guard value.isFinite else { return fallback }
+    return min(maximum, max(minimum, value))
+}
+
+public func compileConfig(_ cfg: Config, logger: Logger = .shared) -> RuntimeConfig {
+    let defaults = Config.defaultConfig
     var compiledApps: [String: CompiledAppGestures] = [:]
     for (bundleID, g) in cfg.apps {
         compiledApps[bundleID] = CompiledAppGestures(
-            left: compileShortcut(g.left),
-            right: compileShortcut(g.right),
-            up: compileShortcut(g.up),
-            down: compileShortcut(g.down)
+            left: compileShortcut(g.left, logger: logger),
+            right: compileShortcut(g.right, logger: logger),
+            up: compileShortcut(g.up, logger: logger),
+            down: compileShortcut(g.down, logger: logger)
         )
     }
     return RuntimeConfig(
@@ -242,12 +250,12 @@ public func compileConfig(_ cfg: Config) -> RuntimeConfig {
         reverseMouseScroll: cfg.reverseMouseScroll,
         reverseMouseHorizontalScroll: cfg.reverseMouseHorizontalScroll,
         swipeFingers: max(2, min(5, cfg.swipeFingers)),
-        swipeThreshold: Float(cfg.swipeThreshold),
-        axisDominance: Float(cfg.axisDominance),
-        maxSwipeDuration: cfg.maxSwipeDuration,
+        swipeThreshold: Float(sanitizeDouble(cfg.swipeThreshold, minimum: 0.001, maximum: 1.0, fallback: defaults.swipeThreshold)),
+        axisDominance: Float(sanitizeDouble(cfg.axisDominance, minimum: 0.0, maximum: 10.0, fallback: defaults.axisDominance)),
+        maxSwipeDuration: sanitizeDouble(cfg.maxSwipeDuration, minimum: 0.05, maximum: 5.0, fallback: defaults.maxSwipeDuration),
         suppressScrollDuringSwipe: cfg.suppressScrollDuringSwipe,
-        landingSkewWindow: max(0.0, cfg.landingSkewWindow),
-        postSwipeCooldown: max(0.0, cfg.postSwipeCooldown),
+        landingSkewWindow: sanitizeDouble(cfg.landingSkewWindow, minimum: 0.0, maximum: 0.5, fallback: defaults.landingSkewWindow),
+        postSwipeCooldown: sanitizeDouble(cfg.postSwipeCooldown, minimum: 0.0, maximum: 2.0, fallback: defaults.postSwipeCooldown),
         apps: compiledApps
     )
 }
@@ -260,18 +268,74 @@ public final class ConfigStore {
     }
 
     public let filePath: String
-    public private(set) var lastLoadSucceeded: Bool = true
+    private let logger: Logger
+    private var lock = os_unfair_lock()
+    private var _lastLoadSucceeded: Bool = true
 
-    public init(filePath: String = ConfigStore.defaultConfigPath) {
+    public var lastLoadSucceeded: Bool {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return _lastLoadSucceeded
+    }
+
+    private enum PathPresence {
+        case missing
+        case regularFile
+        case validSymlink(targetURL: URL)
+        case brokenOrNonRegularSymlink
+        case nonRegular
+        case inaccessible(Int32)
+    }
+
+    public init(filePath: String = ConfigStore.defaultConfigPath, logger: Logger = .shared) {
         self.filePath = filePath
+        self.logger = logger
+    }
+
+    private func inspectPathLocked() -> PathPresence {
+        var lst = Darwin.stat()
+        if Darwin.lstat(filePath, &lst) != 0 {
+            let err = errno
+            return err == ENOENT ? .missing : .inaccessible(err)
+        }
+        let mode = lst.st_mode & S_IFMT
+        if mode == S_IFREG {
+            return .regularFile
+        }
+        if mode == S_IFLNK {
+            let targetURL = URL(fileURLWithPath: filePath).standardizedFileURL.resolvingSymlinksInPath()
+            var targetStat = Darwin.stat()
+            if Darwin.lstat(targetURL.path, &targetStat) == 0 && (targetStat.st_mode & S_IFMT) == S_IFREG {
+                return .validSymlink(targetURL: targetURL)
+            }
+            return .brokenOrNonRegularSymlink
+        }
+        return .nonRegular
     }
 
     @discardableResult
     public func ensureFileExists(defaultConfig: Config = .defaultConfig) -> Bool {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: filePath) {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return ensureFileExistsLocked(defaultConfig: defaultConfig)
+    }
+
+    @discardableResult
+    private func ensureFileExistsLocked(defaultConfig: Config) -> Bool {
+        switch inspectPathLocked() {
+        case .regularFile, .validSymlink:
             return true
+        case .brokenOrNonRegularSymlink, .nonRegular:
+            logger.error("Refusing to overwrite non-regular config entry or broken symlink at \(filePath)")
+            return false
+        case .inaccessible(let err):
+            logger.error("Cannot access config path \(filePath): errno=\(err)")
+            return false
+        case .missing:
+            break
         }
+
+        let fm = FileManager.default
         let dir = (filePath as NSString).deletingLastPathComponent
         do {
             if !dir.isEmpty && !fm.fileExists(atPath: dir) {
@@ -281,37 +345,66 @@ public final class ConfigStore {
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try enc.encode(defaultConfig)
             try data.write(to: URL(fileURLWithPath: filePath), options: .atomic)
-            logInfo("Created default config at \(filePath)")
+            logger.info("Created default config at \(filePath)")
             return true
         } catch {
-            logError("Failed to create default config at \(filePath): \(error)")
+            logger.error("Failed to create default config at \(filePath): \(error)")
             return false
         }
     }
 
     public func load() -> Config {
-        _ = ensureFileExists()
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+
+        _ = ensureFileExistsLocked(defaultConfig: .defaultConfig)
         do {
             let data = try Data(contentsOf: URL(fileURLWithPath: filePath))
             let cfg = try JSONDecoder().decode(Config.self, from: data)
-            lastLoadSucceeded = true
+            _lastLoadSucceeded = true
             return cfg
         } catch {
-            lastLoadSucceeded = false
-            logError("Failed to load config \(filePath): \(error). Using defaults.")
+            _lastLoadSucceeded = false
+            logger.error("Failed to load config \(filePath): \(error). Using defaults.")
             return .defaultConfig
         }
     }
 
     @discardableResult
     public func save(_ config: Config) -> Bool {
-        guard lastLoadSucceeded else {
-            logError("Refusing to overwrite invalid config file at \(filePath); keeping in-memory override only.")
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return saveLocked(config)
+    }
+
+    @discardableResult
+    private func saveLocked(_ config: Config) -> Bool {
+        let presence = inspectPathLocked()
+        if !_lastLoadSucceeded {
+            if case .missing = presence {
+                // Corrupt file was deleted; no invalid file remains to protect.
+            } else {
+                logger.error("Refusing to overwrite invalid config file at \(filePath); keeping in-memory override only.")
+                return false
+            }
+        }
+
+        let targetURL: URL
+        switch presence {
+        case .missing, .regularFile:
+            targetURL = URL(fileURLWithPath: filePath)
+        case .validSymlink(let resolvedURL):
+            targetURL = resolvedURL
+        case .brokenOrNonRegularSymlink, .nonRegular:
+            logger.error("Refusing to overwrite non-regular config entry or broken symlink at \(filePath)")
+            return false
+        case .inaccessible(let err):
+            logger.error("Cannot access config path \(filePath): errno=\(err)")
             return false
         }
 
         let fm = FileManager.default
-        let dir = (filePath as NSString).deletingLastPathComponent
+        let dir = targetURL.deletingLastPathComponent().path
         do {
             if !dir.isEmpty && !fm.fileExists(atPath: dir) {
                 try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -319,11 +412,51 @@ public final class ConfigStore {
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try enc.encode(config)
-            try data.write(to: URL(fileURLWithPath: filePath), options: .atomic)
+            try data.write(to: targetURL, options: .atomic)
+            _lastLoadSucceeded = true
             return true
         } catch {
-            logError("Failed to save config to \(filePath): \(error)")
+            logger.error("Failed to save config to \(filePath): \(error)")
             return false
+        }
+    }
+
+    /// Performs a read-modify-write update so runtime UI toggles preserve valid external
+    /// edits made on disk while never clobbering malformed/in-progress JSON edits.
+    @discardableResult
+    public func update(fallback: Config, _ mutate: (inout Config) -> Void) -> (config: Config, saved: Bool) {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+
+        switch inspectPathLocked() {
+        case .regularFile, .validSymlink:
+            do {
+                let data = try Data(contentsOf: URL(fileURLWithPath: filePath))
+                var onDisk = try JSONDecoder().decode(Config.self, from: data)
+                _lastLoadSucceeded = true
+                mutate(&onDisk)
+                let saved = saveLocked(onDisk)
+                return (onDisk, saved)
+            } catch {
+                _lastLoadSucceeded = false
+                logger.error("Refusing to overwrite invalid config file at \(filePath) during update (\(error)); keeping in-memory override only.")
+                var inMemory = fallback
+                mutate(&inMemory)
+                return (inMemory, false)
+            }
+        case .brokenOrNonRegularSymlink, .nonRegular, .inaccessible:
+            _lastLoadSucceeded = false
+            logger.error("Refusing to overwrite non-regular or inaccessible config entry at \(filePath) during update; keeping in-memory override only.")
+            var inMemory = fallback
+            mutate(&inMemory)
+            return (inMemory, false)
+        case .missing:
+            // No config file exists on disk (e.g. deleted after a corrupt load),
+            // so there is no invalid file left to protect.
+            var inMemory = fallback
+            mutate(&inMemory)
+            let saved = saveLocked(inMemory)
+            return (inMemory, saved)
         }
     }
 }

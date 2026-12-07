@@ -21,6 +21,10 @@ public final class Localizer {
         "menu.quit": "Quit Flickd",
         "tooltip.normal": "Flickd — Trackpad Gestures & Mouse Scroll",
         "tooltip.ax_missing": "Flickd — Accessibility Permission Required",
+        "alert.login_item_failed.title": "Unable to Update Launch at Login",
+        "alert.login_item_failed.message": "macOS could not update Flickd's Launch at Login setting (%@). You can also manage it manually in System Settings → General → Login Items.",
+        "alert.login_item_failed.open_settings": "Open Login Items Settings",
+        "alert.ok": "OK",
     ]
 
     public static let simplifiedChineseStrings: [String: String] = [
@@ -41,6 +45,10 @@ public final class Localizer {
         "menu.quit": "退出 Flickd",
         "tooltip.normal": "Flickd — 触控板手势与鼠标滚轮",
         "tooltip.ax_missing": "Flickd — 需要辅助功能权限（设备控制和数据访问）",
+        "alert.login_item_failed.title": "无法更改登录时启动设置",
+        "alert.login_item_failed.message": "macOS 未能更新 Flickd 的登录时启动设置（%@）。你也可以前往「系统设置 → 通用 → 登录项」手动管理。",
+        "alert.login_item_failed.open_settings": "打开登录项设置",
+        "alert.ok": "好",
     ]
 
     public let language: AppLanguage
@@ -48,9 +56,14 @@ public final class Localizer {
     private let localizedBundle: Bundle?
 
     public static func resolveLanguage(preferredLanguages: [String] = Locale.preferredLanguages) -> AppLanguage {
-        let resolved = Bundle.preferredLocalizations(from: supportedLanguages, forPreferences: preferredLanguages)
-        if let first = resolved.first, first == AppLanguage.zhHans.rawValue || first.hasPrefix("zh") {
-            return .zhHans
+        for raw in preferredLanguages {
+            let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if tag == "zh" || tag.hasPrefix("zh-") || tag.hasPrefix("zh_") {
+                return .zhHans
+            }
+            if tag == "en" || tag.hasPrefix("en-") || tag.hasPrefix("en_") {
+                return .en
+            }
         }
         return .en
     }

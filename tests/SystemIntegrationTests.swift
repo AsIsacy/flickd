@@ -1,12 +1,22 @@
 import Foundation
+import ServiceManagement
 
 public enum SystemIntegrationTests {
     public static func register(in runner: TestRunner) {
         runner.register("SystemIntegrationTests.loginItemUnbundledGuardReturnsNotFound") {
             try testLoginItemUnbundledGuard()
         }
+        runner.register("SystemIntegrationTests.loginItemMapsSMAppServiceNotFoundToNotRegisteredForBundledApp") {
+            try testLoginItemMapStatusNotFoundTreatedAsNotRegistered()
+        }
         runner.register("SystemIntegrationTests.loginItemMockedBundleTransitionsAndRequiresApproval") {
             try testLoginItemMockedBundleLifecycle()
+        }
+        runner.register("SystemIntegrationTests.loginItemIdempotentErrorsAndUnexpectedErrorRethrow") {
+            try testLoginItemIdempotentErrorsAndRethrow()
+        }
+        runner.register("SystemIntegrationTests.realUnbundledCLILoginItemControllerReturnsNotFound") {
+            try testRealUnbundledCLILoginItemController()
         }
         runner.register("SystemIntegrationTests.loginItemOpenSettingsAndFallbackURL") {
             try testLoginItemOpenSettingsFallback()
@@ -16,6 +26,9 @@ public enum SystemIntegrationTests {
         }
         runner.register("SystemIntegrationTests.instanceLockPreventsSecondInstanceAndReleases") {
             try testInstanceLock()
+        }
+        runner.register("SystemIntegrationTests.reopenNotifierDeliversDarwinNotificationAndStops") {
+            try testReopenNotifierDeliversAndStops()
         }
     }
 
@@ -80,6 +93,31 @@ public enum SystemIntegrationTests {
         try assertEqual(cliEnable, .notFound)
     }
 
+    private static func testLoginItemMapStatusNotFoundTreatedAsNotRegistered() throws {
+        // Freshly installed `.app` bundles receive `SMAppService.Status.notFound` from
+        // backgroundtaskmanagementd until `register()` is called once; mapping it to
+        // `.notRegistered` keeps the menu item clickable while unbundled CLI runs still
+        // return `.notFound` via `isAppBundleProvider()`.
+        try assertEqual(SMAppServiceLoginItemController.mapStatus(.notFound), .notRegistered)
+        try assertEqual(SMAppServiceLoginItemController.mapStatus(.notRegistered), .notRegistered)
+        try assertEqual(SMAppServiceLoginItemController.mapStatus(.enabled), .enabled)
+        try assertEqual(SMAppServiceLoginItemController.mapStatus(.requiresApproval), .requiresApproval)
+
+        var rawStatus: SMAppService.Status = .notFound
+        let controller = SMAppServiceLoginItemController(
+            isAppBundle: { true },
+            statusProvider: { SMAppServiceLoginItemController.mapStatus(rawStatus) },
+            register: { rawStatus = .enabled },
+            unregister: { rawStatus = .notRegistered },
+            workspace: MockWorkspace()
+        )
+        try assertEqual(controller.status, .notRegistered)
+        let afterEnable = try controller.setEnabled(true)
+        try assertEqual(afterEnable, .enabled)
+        let afterDisable = try controller.setEnabled(false)
+        try assertEqual(afterDisable, .notRegistered)
+    }
+
     private static func testLoginItemMockedBundleLifecycle() throws {
         var currentStatus: LoginItemStatus = .notRegistered
         let workspace = MockWorkspace()
@@ -128,6 +166,87 @@ public enum SystemIntegrationTests {
         )
         let throwingApprovalResult = try throwingApprovalController.setEnabled(true)
         try assertEqual(throwingApprovalResult, .requiresApproval)
+    }
+
+    private static func testLoginItemIdempotentErrorsAndRethrow() throws {
+        let workspace = MockWorkspace()
+
+        // Already enabled: register throws, status is already .enabled -> succeeds idempotently
+        let alreadyEnabled = SMAppServiceLoginItemController(
+            isAppBundle: { true },
+            statusProvider: { .enabled },
+            register: { throw DummyError.unexpectedFailure },
+            unregister: {},
+            workspace: workspace
+        )
+        let alreadyEnabledResult = try alreadyEnabled.setEnabled(true)
+        try assertEqual(alreadyEnabledResult, .enabled)
+
+        // Already unregistered: unregister throws, status is already .notRegistered -> succeeds idempotently
+        let alreadyUnregistered = SMAppServiceLoginItemController(
+            isAppBundle: { true },
+            statusProvider: { .notRegistered },
+            register: {},
+            unregister: { throw DummyError.unexpectedFailure },
+            workspace: workspace
+        )
+        let alreadyUnregisteredResult = try alreadyUnregistered.setEnabled(false)
+        try assertEqual(alreadyUnregisteredResult, .notRegistered)
+
+        // Genuine failure: register throws while status stays .notRegistered -> MUST rethrow
+        let realRegisterFailure = SMAppServiceLoginItemController(
+            isAppBundle: { true },
+            statusProvider: { .notRegistered },
+            register: { throw DummyError.unexpectedFailure },
+            unregister: {},
+            workspace: workspace
+        )
+        var registerThrew = false
+        do {
+            _ = try realRegisterFailure.setEnabled(true)
+        } catch DummyError.unexpectedFailure {
+            registerThrew = true
+        }
+        try assertTrue(registerThrew, "setEnabled(true) must rethrow when register fails and status remains .notRegistered")
+
+        // Genuine failure: unregister throws while status stays .enabled -> MUST rethrow
+        let realUnregisterFailure = SMAppServiceLoginItemController(
+            isAppBundle: { true },
+            statusProvider: { .enabled },
+            register: {},
+            unregister: { throw DummyError.unexpectedFailure },
+            workspace: workspace
+        )
+        var unregisterThrew = false
+        do {
+            _ = try realUnregisterFailure.setEnabled(false)
+        } catch DummyError.unexpectedFailure {
+            unregisterThrew = true
+        }
+        try assertTrue(unregisterThrew, "setEnabled(false) must rethrow when unregister fails and status remains .enabled")
+
+        // Case-insensitive .APP path extension detection
+        let upperBundle = SMAppServiceLoginItemController(
+            bundleURL: URL(fileURLWithPath: "/Applications/Flickd.APP"),
+            workspace: workspace
+        )
+        try assertNotEqual(upperBundle.status, .notFound, ".APP bundle extension should be treated case-insensitively")
+    }
+
+    private static func testRealUnbundledCLILoginItemController() throws {
+        // When running from the bare CLI test binary (not inside a `.app` bundle),
+        // default SMAppServiceLoginItemController() with zero mocks must report `.notFound`.
+        try assertNotEqual(
+            Bundle.main.bundleURL.pathExtension.lowercased(),
+            "app",
+            "CLI test binary must not be inside a .app bundle"
+        )
+        let realController = SMAppServiceLoginItemController()
+        try assertEqual(realController.status, .notFound)
+        let enableResult = try realController.setEnabled(true)
+        let disableResult = try realController.setEnabled(false)
+        try assertEqual(enableResult, .notFound)
+        try assertEqual(disableResult, .notFound)
     }
 
     private static func testLoginItemOpenSettingsFallback() throws {
@@ -217,17 +336,82 @@ public enum SystemIntegrationTests {
         // Idempotent re-acquire on same lock instance returns true
         try assertTrue(lock1.acquire())
 
-        // Second lock on same path must fail
+        // Second lock on same path must fail with .alreadyRunning
+        try assertEqual(lock2.acquireWithResult(), .alreadyRunning, "Second InstanceLock acquireWithResult() on same lockPath must return .alreadyRunning")
         try assertFalse(lock2.acquire(), "Second InstanceLock acquire() on same lockPath must fail")
         try assertFalse(lock2.isLocked)
 
         // Release first lock -> second lock now succeeds
         lock1.release()
         try assertFalse(lock1.isLocked)
-        try assertTrue(lock2.acquire(), "Second InstanceLock acquire() must succeed after first release()")
+        try assertEqual(lock2.acquireWithResult(), .acquired, "Second InstanceLock acquireWithResult() must succeed after first release()")
         try assertTrue(lock2.isLocked)
 
         lock2.release()
         try assertFalse(lock2.isLocked)
+
+        // Child process spawned while InstanceLock is held must NOT inherit the flock fd (O_CLOEXEC)
+        try assertEqual(lock1.acquireWithResult(), .acquired)
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["2"]
+        try child.run()
+        defer {
+            if child.isRunning {
+                child.terminate()
+                child.waitUntilExit()
+            }
+        }
+        try assertTrue(child.isRunning, "Child sleep process must be running while testing O_CLOEXEC")
+        lock1.release()
+        try assertEqual(
+            lock2.acquireWithResult(),
+            .acquired,
+            "Releasing parent InstanceLock must free the flock even while a child process is still running (O_CLOEXEC)"
+        )
+        lock2.release()
+
+        // Unwritable/invalid parent path (regular file used as directory) must return .failed, NOT .alreadyRunning
+        let blockingFile = tempDir.appendingPathComponent("not-a-dir")
+        try "blocker".write(to: blockingFile, atomically: true, encoding: .utf8)
+        let badLock = InstanceLock(
+            lockPath: blockingFile.appendingPathComponent("instance.lock").path,
+            logger: Logger(logFilePath: tempDir.appendingPathComponent("lock-err.log").path)
+        )
+        let badResult = badLock.acquireWithResult()
+        if case .failed = badResult {
+            // expected
+        } else {
+            try failTest("Invalid lock path must return .failed, got \(badResult)")
+        }
+        try assertFalse(badLock.isLocked)
+    }
+
+    private static func testReopenNotifierDeliversAndStops() throws {
+        let uniqueName = "com.asisacy.flickd.test.reopen.\(UUID().uuidString)"
+        let receiver = ReopenNotifier(notificationName: uniqueName)
+        let sender = ReopenNotifier(notificationName: uniqueName)
+
+        var receivedCount = 0
+        var receivedOnMainThread = false
+        receiver.observeReopenNotifications {
+            receivedCount += 1
+            receivedOnMainThread = Thread.isMainThread
+        }
+        defer { receiver.stopObserving() }
+
+        sender.postReopenNotification()
+        let deadline = Date().addingTimeInterval(2.0)
+        while receivedCount == 0 && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        try assertEqual(receivedCount, 1, "ReopenNotifier must receive posted Darwin notification")
+        try assertTrue(receivedOnMainThread, "ReopenNotifier handler must execute on main thread")
+
+        // After stopObserving(), further posts must not invoke the handler
+        receiver.stopObserving()
+        sender.postReopenNotification()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        try assertEqual(receivedCount, 1, "Stopped ReopenNotifier must not fire on subsequent posts")
     }
 }

@@ -16,6 +16,24 @@ public enum ConfigTests {
         runner.register("ConfigTests.compileConfigClampsAndCompilesShortcuts") {
             try testCompileConfigClampsAndCompilesShortcuts()
         }
+        runner.register("ConfigTests.compileConfigSanitizesInvalidNumericValues") {
+            try testCompileConfigSanitizesInvalidNumericValues()
+        }
+        runner.register("ConfigTests.configStoreUpdateMergesExternalEditsAndProtectsCorruptDisk") {
+            try testConfigStoreUpdateMergesAndProtects()
+        }
+        runner.register("ConfigTests.corruptLoadThenDeleteFileAllowsUpdateToRecreateConfig") {
+            try testCorruptLoadThenDeleteFileAllowsUpdateToRecreateConfig()
+        }
+        runner.register("ConfigTests.corruptLoadThenDeleteFileAllowsDirectSaveToRecreateConfig") {
+            try testCorruptLoadThenDeleteFileAllowsDirectSave()
+        }
+        runner.register("ConfigTests.symlinksAndDirectoryAtConfigPathAreHandledSafely") {
+            try testSymlinksAndDirectoryAtConfigPath()
+        }
+        runner.register("ConfigTests.exampleConfigMatchesDefaultConfigAndContainsAllKeys") {
+            try testExampleConfigMatchesDefaultConfig()
+        }
         runner.register("LoggerTests.createsLogFileAndGatesDebugMode") {
             try testLoggerCreatesFileAndGatesDebug()
         }
@@ -172,6 +190,280 @@ public enum ConfigTests {
         let chrome = try assertNotNil(compiled.apps["com.google.Chrome"])
         try assertEqual(chrome.left?.keyCode, 30)  // ]
         try assertEqual(chrome.right?.keyCode, 33) // [
+    }
+
+    private static func testCompileConfigSanitizesInvalidNumericValues() throws {
+        var cfg = Config.defaultConfig
+        cfg.swipeThreshold = -0.25
+        cfg.axisDominance = -3.0
+        cfg.maxSwipeDuration = 0.0
+        cfg.landingSkewWindow = .nan
+        cfg.postSwipeCooldown = .infinity
+
+        let compiled = compileConfig(cfg)
+        try assertTrue(compiled.swipeThreshold >= 0.001, "Negative swipeThreshold must clamp to positive minimum")
+        try assertTrue(compiled.axisDominance >= 0.0, "Negative axisDominance must clamp to >= 0")
+        try assertTrue(compiled.maxSwipeDuration >= 0.05, "Zero/negative maxSwipeDuration must clamp to >= 0.05")
+        try assertApproxEqual(compiled.landingSkewWindow, Config.defaultConfig.landingSkewWindow)
+        try assertApproxEqual(compiled.postSwipeCooldown, Config.defaultConfig.postSwipeCooldown)
+
+        // Accidental millisecond typos (e.g. 45 instead of 0.045) must clamp to safe upper bounds
+        var typoCfg = Config.defaultConfig
+        typoCfg.swipeThreshold = 5.0
+        typoCfg.axisDominance = 99.0
+        typoCfg.maxSwipeDuration = 120.0
+        typoCfg.landingSkewWindow = 45.0
+        typoCfg.postSwipeCooldown = 200.0
+        typoCfg.apps["com.example.BadKey"] = AppGestures(left: ShortcutSpec(key: "notakey", modifiers: ["badmod"]))
+
+        let dir = try makeTempDir(prefix: "flickd-compile-log")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logURL = dir.appendingPathComponent("compile.log")
+        let customLogger = Logger(logFilePath: logURL.path)
+
+        let clamped = compileConfig(typoCfg, logger: customLogger)
+        try assertApproxEqual(Double(clamped.swipeThreshold), 1.0)
+        try assertApproxEqual(Double(clamped.axisDominance), 10.0)
+        try assertApproxEqual(clamped.maxSwipeDuration, 5.0)
+        try assertApproxEqual(clamped.landingSkewWindow, 0.5)
+        try assertApproxEqual(clamped.postSwipeCooldown, 2.0)
+
+        let logText = try String(contentsOf: logURL, encoding: .utf8)
+        try assertTrue(logText.contains("Unknown key name in config: notakey"), "compileConfig must route errors to injected logger")
+    }
+
+    private static func testConfigStoreUpdateMergesAndProtects() throws {
+        let dir = try makeTempDir(prefix: "flickd-update-test")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let configURL = dir.appendingPathComponent("config.json")
+        let logger = Logger(logFilePath: dir.appendingPathComponent("config.log").path)
+        let store = ConfigStore(filePath: configURL.path, logger: logger)
+
+        let initial = store.load()
+        try assertTrue(store.lastLoadSucceeded)
+
+        // User edits disk externally without calling load()
+        let externalJSON = """
+        {
+          "gesturesEnabled": true,
+          "reverseMouseScroll": true,
+          "apps": {
+            "com.brave.Browser": {
+              "left": { "key": "]", "modifiers": ["cmd", "shift"] }
+            }
+          }
+        }
+        """
+        try externalJSON.write(to: configURL, atomically: true, encoding: .utf8)
+
+        let (merged, saved) = store.update(fallback: initial) { cfg in
+            cfg.reverseMouseScroll = false
+        }
+        try assertTrue(saved)
+        try assertFalse(merged.reverseMouseScroll)
+        try assertNotNil(merged.apps["com.brave.Browser"], "update() must preserve external disk edits")
+
+        let persisted = try JSONDecoder().decode(Config.self, from: Data(contentsOf: configURL))
+        try assertFalse(persisted.reverseMouseScroll)
+        try assertNotNil(persisted.apps["com.brave.Browser"])
+
+        // User introduces broken WIP JSON on disk without calling load()
+        let brokenWIP = "{ \"apps\": { broken"
+        try brokenWIP.write(to: configURL, atomically: true, encoding: .utf8)
+
+        let (inMem, savedBroken) = store.update(fallback: merged) { cfg in
+            cfg.gesturesEnabled = false
+        }
+        try assertFalse(savedBroken, "update() must refuse to overwrite invalid JSON on disk")
+        try assertFalse(store.lastLoadSucceeded)
+        try assertFalse(inMem.gesturesEnabled)
+        let preservedBroken = try String(contentsOf: configURL, encoding: .utf8)
+        try assertEqual(preservedBroken, brokenWIP)
+    }
+
+    private static func testCorruptLoadThenDeleteFileAllowsUpdateToRecreateConfig() throws {
+        let dir = try makeTempDir(prefix: "flickd-corrupt-delete-update")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let configURL = dir.appendingPathComponent("config.json")
+        let logger = Logger(logFilePath: dir.appendingPathComponent("config.log").path)
+        let store = ConfigStore(filePath: configURL.path, logger: logger)
+
+        // 1. Corrupt config.json causes load() to set lastLoadSucceeded = false
+        try "{ corrupt json".write(to: configURL, atomically: true, encoding: .utf8)
+        let fallback = store.load()
+        try assertFalse(store.lastLoadSucceeded, "Corrupt load() must set lastLoadSucceeded = false")
+        try assertEqual(fallback, Config.defaultConfig)
+
+        // 2. User deletes the corrupt config.json, then toggles a setting via update()
+        try FileManager.default.removeItem(at: configURL)
+        try assertFalse(FileManager.default.fileExists(atPath: configURL.path))
+
+        let (recreated, saved) = store.update(fallback: fallback) { cfg in
+            cfg.gesturesEnabled = false
+        }
+        try assertTrue(saved, "update() must recreate config.json once corrupt file has been deleted")
+        try assertTrue(store.lastLoadSucceeded, "lastLoadSucceeded must reset to true when recreating deleted config")
+        try assertFalse(recreated.gesturesEnabled)
+        try assertTrue(FileManager.default.fileExists(atPath: configURL.path), "config.json must exist on disk after update()")
+
+        let reloaded = store.load()
+        try assertTrue(store.lastLoadSucceeded)
+        try assertFalse(reloaded.gesturesEnabled)
+        try assertEqual(reloaded, recreated)
+
+        // 3. Same recovery path when lastLoadSucceeded was flipped to false by a prior update()
+        try "{ broken again".write(to: configURL, atomically: true, encoding: .utf8)
+        let (inMemAfterBroken, savedBroken) = store.update(fallback: reloaded) { cfg in
+            cfg.reverseMouseScroll = false
+        }
+        try assertFalse(savedBroken)
+        try assertFalse(store.lastLoadSucceeded)
+
+        try FileManager.default.removeItem(at: configURL)
+        let (recoveredAgain, savedAgain) = store.update(fallback: inMemAfterBroken) { cfg in
+            cfg.gesturesEnabled = true
+        }
+        try assertTrue(savedAgain, "update() must also recover after corrupt-update -> delete -> update")
+        try assertTrue(store.lastLoadSucceeded)
+        let decodedAgain = try JSONDecoder().decode(Config.self, from: Data(contentsOf: configURL))
+        try assertEqual(decodedAgain, recoveredAgain)
+        try assertTrue(decodedAgain.gesturesEnabled)
+        try assertFalse(decodedAgain.reverseMouseScroll)
+    }
+
+    private static func isSymlink(atPath path: String) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    private static func testCorruptLoadThenDeleteFileAllowsDirectSave() throws {
+        let dir = try makeTempDir(prefix: "flickd-corrupt-delete-save")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let configURL = dir.appendingPathComponent("config.json")
+        let logger = Logger(logFilePath: dir.appendingPathComponent("config.log").path)
+        let store = ConfigStore(filePath: configURL.path, logger: logger)
+
+        try "{ invalid json".write(to: configURL, atomically: true, encoding: .utf8)
+        _ = store.load()
+        try assertFalse(store.lastLoadSucceeded)
+
+        var custom = Config.defaultConfig
+        custom.reverseMouseScroll = false
+        try assertFalse(store.save(custom), "save() must still refuse while corrupt file exists on disk")
+
+        // Delete the corrupt file -> direct save() must now recreate config.json and recover lastLoadSucceeded
+        try FileManager.default.removeItem(at: configURL)
+        try assertTrue(store.save(custom), "direct save() must recreate config.json once corrupt file is deleted")
+        try assertTrue(store.lastLoadSucceeded, "direct save() must reset lastLoadSucceeded to true after recreating file")
+        let decoded = try JSONDecoder().decode(Config.self, from: Data(contentsOf: configURL))
+        try assertEqual(decoded, custom)
+    }
+
+    private static func testSymlinksAndDirectoryAtConfigPath() throws {
+        let dir = try makeTempDir(prefix: "flickd-symlink-dir")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fm = FileManager.default
+        let logger = Logger(logFilePath: dir.appendingPathComponent("config.log").path)
+
+        // 1. Broken symlink must NEVER be overwritten or replaced by ensureFileExists/load/update/save
+        let brokenLink = dir.appendingPathComponent("broken-config.json")
+        let missingTarget = dir.appendingPathComponent("does-not-exist.json")
+        try fm.createSymbolicLink(atPath: brokenLink.path, withDestinationPath: missingTarget.path)
+        try assertTrue(isSymlink(atPath: brokenLink.path))
+
+        let brokenStore = ConfigStore(filePath: brokenLink.path, logger: logger)
+        try assertFalse(brokenStore.ensureFileExists(), "ensureFileExists must not clobber a broken symlink")
+        try assertTrue(isSymlink(atPath: brokenLink.path), "Broken symlink must remain a symlink after ensureFileExists")
+
+        let brokenLoaded = brokenStore.load()
+        try assertEqual(brokenLoaded, Config.defaultConfig)
+        try assertFalse(brokenStore.lastLoadSucceeded)
+        try assertTrue(isSymlink(atPath: brokenLink.path), "Broken symlink must remain a symlink after load")
+
+        let (brokenUpdated, brokenSaved) = brokenStore.update(fallback: brokenLoaded) { $0.gesturesEnabled = false }
+        try assertFalse(brokenSaved, "update() must refuse to overwrite a broken symlink")
+        try assertFalse(brokenUpdated.gesturesEnabled)
+        try assertTrue(isSymlink(atPath: brokenLink.path), "Broken symlink must remain a symlink after update")
+
+        try assertFalse(brokenStore.save(brokenUpdated), "save() must refuse to overwrite a broken symlink")
+        try assertTrue(isSymlink(atPath: brokenLink.path), "Broken symlink must remain a symlink after save")
+        try assertFalse(fm.fileExists(atPath: missingTarget.path))
+
+        // 2. Valid relative symlink must remain a symlink while atomic writes update the target dotfiles file
+        let dotfilesDir = dir.appendingPathComponent("dotfiles", isDirectory: true)
+        let cfgDir = dir.appendingPathComponent("cfg", isDirectory: true)
+        try fm.createDirectory(at: dotfilesDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cfgDir, withIntermediateDirectories: true)
+        let realTarget = dotfilesDir.appendingPathComponent("flickd.json")
+        try "{\"reverseMouseScroll\": true}".write(to: realTarget, atomically: true, encoding: .utf8)
+
+        let validLink = cfgDir.appendingPathComponent("config.json")
+        try fm.createSymbolicLink(atPath: validLink.path, withDestinationPath: "../dotfiles/flickd.json")
+        try assertTrue(isSymlink(atPath: validLink.path))
+
+        let symlinkStore = ConfigStore(filePath: validLink.path, logger: logger)
+        let loadedViaLink = symlinkStore.load()
+        try assertTrue(symlinkStore.lastLoadSucceeded)
+        try assertTrue(loadedViaLink.reverseMouseScroll)
+
+        let (updatedViaLink, savedViaLink) = symlinkStore.update(fallback: loadedViaLink) { cfg in
+            cfg.reverseMouseScroll = false
+        }
+        try assertTrue(savedViaLink, "update() through a valid symlink must succeed")
+        try assertFalse(updatedViaLink.reverseMouseScroll)
+        try assertTrue(isSymlink(atPath: validLink.path), "update() must preserve valid symlink instead of replacing it with a regular file")
+        let targetDecoded = try JSONDecoder().decode(Config.self, from: Data(contentsOf: realTarget))
+        try assertFalse(targetDecoded.reverseMouseScroll, "Symlink target file must receive the updated config")
+
+        // 3. Directory at config path must never be clobbered
+        let dirAtConfig = dir.appendingPathComponent("dir-as-config.json", isDirectory: true)
+        try fm.createDirectory(at: dirAtConfig, withIntermediateDirectories: true)
+        let dirStore = ConfigStore(filePath: dirAtConfig.path, logger: logger)
+        try assertFalse(dirStore.ensureFileExists())
+        _ = dirStore.load()
+        try assertFalse(dirStore.lastLoadSucceeded)
+        let (_, dirUpdateSaved) = dirStore.update(fallback: .defaultConfig) { $0.gesturesEnabled = false }
+        try assertFalse(dirUpdateSaved)
+        try assertFalse(dirStore.save(.defaultConfig))
+        var isDir: ObjCBool = false
+        try assertTrue(fm.fileExists(atPath: dirAtConfig.path, isDirectory: &isDir) && isDir.boolValue, "Directory at config path must remain intact")
+    }
+
+    private static func resolveRepoRoot() throws -> URL {
+        let fm = FileManager.default
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+        if fm.fileExists(atPath: cwd.appendingPathComponent("config.example.json").path) {
+            return cwd
+        }
+        let fromFile = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        if fm.fileExists(atPath: fromFile.appendingPathComponent("config.example.json").path) {
+            return fromFile
+        }
+        try failTest("Could not locate repository root containing config.example.json")
+    }
+
+    private static func testExampleConfigMatchesDefaultConfig() throws {
+        let root = try resolveRepoRoot()
+        let exampleURL = root.appendingPathComponent("config.example.json")
+        let data = try Data(contentsOf: exampleURL)
+        let decoded = try JSONDecoder().decode(Config.self, from: data)
+        try assertEqual(decoded, Config.defaultConfig, "config.example.json must match Config.defaultConfig")
+
+        // Verify all top-level keys of Config.defaultConfig are explicitly documented in config.example.json
+        let defaultData = try JSONEncoder().encode(Config.defaultConfig)
+        let defaultJSON = try JSONSerialization.jsonObject(with: defaultData) as? [String: Any]
+        let exampleJSON = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let defaultObj = try assertNotNil(defaultJSON)
+        let exampleObj = try assertNotNil(exampleJSON)
+        try assertEqual(
+            Set(exampleObj.keys),
+            Set(defaultObj.keys),
+            "config.example.json must include every config key from Config.defaultConfig"
+        )
     }
 
     private static func testLoggerCreatesFileAndGatesDebug() throws {

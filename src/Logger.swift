@@ -6,7 +6,10 @@ public final class Logger {
     public static let shared = Logger()
 
     public static var defaultLogFilePath: String {
-        (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/flickd.log")
+        if let override = ProcessInfo.processInfo.environment["FLICKD_LOG_PATH"], !override.isEmpty {
+            return override
+        }
+        return (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/flickd.log")
     }
 
     public static let defaultMaxBytes: UInt64 = 2 * 1024 * 1024

@@ -19,11 +19,18 @@ public enum LocalizationTests {
     private static func testResolveLanguage() throws {
         try assertEqual(Localizer.resolveLanguage(preferredLanguages: ["zh-Hans-CN"]), .zhHans)
         try assertEqual(Localizer.resolveLanguage(preferredLanguages: ["zh-Hans"]), .zhHans)
+        try assertEqual(Localizer.resolveLanguage(preferredLanguages: ["zh-Hans-TW", "en-TW"]), .zhHans)
         try assertEqual(Localizer.resolveLanguage(preferredLanguages: ["zh-Hans-SG", "en-US"]), .zhHans)
+        try assertEqual(Localizer.resolveLanguage(preferredLanguages: ["zh-Hant-TW", "en-US"]), .zhHans, "Traditional Chinese must resolve to Chinese rather than English")
+        try assertEqual(Localizer.resolveLanguage(preferredLanguages: ["zh-Hant-HK"]), .zhHans)
+        try assertEqual(Localizer.resolveLanguage(preferredLanguages: ["zh-TW"]), .zhHans)
+        try assertEqual(Localizer.resolveLanguage(preferredLanguages: ["fr-FR", "zh-Hant-TW"]), .zhHans)
+        try assertEqual(Localizer.resolveLanguage(preferredLanguages: ["en-US", "zh-Hans-CN"]), .en, "English preferred before Chinese must stay .en")
         try assertEqual(Localizer.resolveLanguage(preferredLanguages: ["en-US"]), .en)
         try assertEqual(Localizer.resolveLanguage(preferredLanguages: ["en"]), .en)
         try assertEqual(Localizer.resolveLanguage(preferredLanguages: ["fr-FR"]), .en, "Unsupported locale must fall back to .en")
         try assertEqual(Localizer.resolveLanguage(preferredLanguages: ["ja-JP", "de-DE"]), .en)
+        try assertEqual(Localizer.resolveLanguage(preferredLanguages: []), .en)
     }
 
     private static func loadStringsPlist(at path: String) throws -> [String: String] {
@@ -97,6 +104,10 @@ public enum LocalizationTests {
             "menu.view_logs",
             "menu.hide_icon",
             "menu.quit",
+            "alert.login_item_failed.title",
+            "alert.login_item_failed.message",
+            "alert.login_item_failed.open_settings",
+            "alert.ok",
         ]
         for key in coreKeys {
             try assertEqual(enLocalizer.string(forKey: key), Localizer.englishStrings[key])

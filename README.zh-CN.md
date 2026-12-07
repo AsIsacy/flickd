@@ -64,13 +64,14 @@ make uninstall  # 退出并移除 /Applications/Flickd.app（保留 config.json�
 ### 命令行参数（无头模式 / 调试 / 自定义配置）
 
 ```text
-/Applications/Flickd.app/Contents/MacOS/flickd [--headless] [--debug] [--prompt-accessibility] [--config <path>] [--help]
+/Applications/Flickd.app/Contents/MacOS/flickd [--headless] [--debug] [--prompt-accessibility] [--config <path>] [--unregister-login-item] [--help]
 ```
 
 - `--headless`：后台静默运行，不创建菜单栏图标（仍受单实例锁保护；之后从 Finder/Spotlight 打开 `Flickd.app` 时会自动唤醒显示菜单栏图标）。
 - `-d, --debug`：在 `~/Library/Logs/flickd.log` 中输出详细调试日志。
 - `--prompt-accessibility`：在 `--headless` 模式下也主动触发辅助功能权限弹窗。
 - `-c, --config <path>`：指定自定义配置文件路径。
+- `--unregister-login-item`：注销 `SMAppService` 登录时启动项并立即退出（卸载时自动调用）。
 
 ## 配置文件
 

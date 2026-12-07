@@ -27,6 +27,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private let accessibility: AccessibilityControlling
     private let workspace: WorkspaceOpening
     private let localizer: Localizer
+    private let logger: Logger
+    private let onLoginItemError: ((Bool, Error) -> Void)?
     private let onQuit: () -> Void
 
     private var generationLock = os_unfair_lock()
@@ -49,7 +51,9 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         accessibility: AccessibilityControlling,
         workspace: WorkspaceOpening = SystemWorkspaceOpener(),
         localizer: Localizer = Localizer(),
+        logger: Logger = .shared,
         showImmediately: Bool = true,
+        onLoginItemError: ((Bool, Error) -> Void)? = nil,
         onQuit: @escaping () -> Void = { NSApp.terminate(nil) }
     ) {
         self.engine = engine
@@ -57,6 +61,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         self.accessibility = accessibility
         self.workspace = workspace
         self.localizer = localizer
+        self.logger = logger
+        self.onLoginItemError = onLoginItemError
         self.onQuit = onQuit
         self.menu = NSMenu(title: "Flickd")
 
@@ -367,15 +373,35 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
                     loginItem.openLoginItemsSettings()
                 }
             } catch {
-                logError("Failed to update Launch at Login (\(targetEnabled)): \(error)")
+                let nsErr = error as NSError
+                logger.error("Failed to update Launch at Login (\(targetEnabled)): \(nsErr.domain) (\(nsErr.code)) \(nsErr.localizedDescription)")
+                if let errorHandler = onLoginItemError {
+                    errorHandler(targetEnabled, error)
+                } else {
+                    presentLoginItemErrorAlert(error: nsErr)
+                }
             }
         }
         engine.refreshStatus()
         applyStatus(engine.currentStatus)
     }
 
+    private func presentLoginItemErrorAlert(error: NSError) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = localizer.string(forKey: "alert.login_item_failed.title")
+        let detail = "\(error.localizedDescription) [\(error.domain): \(error.code)]"
+        alert.informativeText = localizer.formatted("alert.login_item_failed.message", detail)
+        alert.addButton(withTitle: localizer.string(forKey: "alert.login_item_failed.open_settings"))
+        alert.addButton(withTitle: localizer.string(forKey: "alert.ok"))
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            loginItem.openLoginItemsSettings()
+        }
+    }
+
     @objc private func openConfigAction(_ sender: Any?) {
-        let store = ConfigStore(filePath: engine.configFilePath)
+        let store = ConfigStore(filePath: engine.configFilePath, logger: logger)
         _ = store.ensureFileExists(defaultConfig: .defaultConfig)
         _ = workspace.openFile(atPath: engine.configFilePath)
     }
