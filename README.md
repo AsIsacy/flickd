@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-An ultra-lightweight, headless native macOS Swift daemon (**~9 MB RAM**, `0.0%` idle CPU, zero GUI / zero menu bar icon) that replaces BetterTouchTool for two everyday input needs:
+An ultra-lightweight, native macOS Swift utility (`LSUIElement`, zero Dock icon, `0.0%` idle CPU) with an optional pure-AppKit menu bar icon (and `--headless` mode) that replaces BetterTouchTool for two everyday input needs:
 
 1. **Per-app 3-finger trackpad swipes** (pre-configured for **Google Chrome** and **Safari**):
    - 3-finger swipe right → `⇧⌘[` (Previous tab)
@@ -13,13 +13,15 @@ An ultra-lightweight, headless native macOS Swift daemon (**~9 MB RAM**, `0.0%` 
 
 ## Why `flickd`?
 
-- **Tiny footprint**: Single ~124 KB native Swift binary, **~9 MB** physical memory footprint (Activity Monitor `footprint`), no Electron, no scripting VM, no helper subprocesses.
-- **No accidental triggers**: Requires coherent multi-finger motion along the dominant axis within a time window; 4+ finger gestures (Mission Control / Spaces) lock out 3-finger detection until all fingers lift.
-- **Zero-allocation hot path**: Built directly on macOS `MultitouchSupport` + a single `CGEventTap` for scroll wheel events, with sleep/wake recovery and `SIGHUP` hot config reload.
+- **Pure native AppKit & tiny footprint**: Compiled native Swift binary with zero Electron, zero SwiftUI windows, and zero helper subprocesses.
+- **No accidental browser back/forward triggers**: Coordinates `MultitouchSupport` finger tracking with a `CGEventTap` scroll filter (45 ms landing-skew holdback, `kCGScrollPhaseCancelled` cancellation, and post-lift momentum suppression) so 3-finger Chrome tab switching never triggers 2-finger Back/Forward navigation, while normal 2-finger swipes stay intact. See [docs/gesture-conflict-research.md](docs/gesture-conflict-research.md).
+- **Menu bar UI or headless**: Pure AppKit `NSStatusItem` menu (localized in English and Simplified Chinese) with status/trackpad count, quick toggles, `SMAppService` Launch at Login, config/log shortcuts, and **Hide Menu Bar Icon** (re-opening `Flickd.app` restores the icon; or pass `--headless` for background-only operation).
+- **Resilient device & session recovery**: IOKit `AppleMultitouchDevice` hotplug monitoring, sleep/wake & display-wake re-attachment, `CGEventTap` mach-port self-healing, and `SIGHUP` hot config reload.
 
 ## Requirements
 
-- macOS on Apple Silicon or Intel with Xcode Command Line Tools (`swiftc`)
+- macOS 13.0+ (Apple Silicon or Intel)
+- Xcode Command Line Tools (`swiftc`) if building from source
 - System Settings → **Trackpad → More Gestures**: set Mission Control / Swipe between full-screen apps to **4 fingers** (or off) so 3-finger swipes are free.
 
 ## Install & Usage
@@ -30,9 +32,9 @@ An ultra-lightweight, headless native macOS Swift daemon (**~9 MB RAM**, `0.0%` 
 curl -fsSL https://raw.githubusercontent.com/AsIsacy/flickd/main/install.sh | bash
 ```
 
-Or download `Flickd-v*-macos-universal.zip` from [GitHub Releases](https://github.com/AsIsacy/flickd/releases), unzip, and run `./install.sh`.
+Or download `Flickd-v*-macos-universal.zip` from [GitHub Releases](https://github.com/AsIsacy/flickd/releases), unzip, and run `./install.sh` (or drag `Flickd.app` into `/Applications`).
 
-> **Note:** Prebuilt releases are ad-hoc signed (no paid Apple Developer ID). `install.sh` automatically clears the macOS quarantine attribute (`xattr -dr com.apple.quarantine ~/Applications/Flickd.app`).
+> **Note:** Prebuilt releases are ad-hoc signed (no paid Apple Developer ID). `install.sh` automatically clears the macOS quarantine attribute (`xattr -dr com.apple.quarantine /Applications/Flickd.app`) and migrates any legacy `~/Applications/Flickd.app` / LaunchAgent installation while preserving `~/.config/flickd/config.json`.
 
 To uninstall:
 
@@ -44,30 +46,48 @@ curl -fsSL https://raw.githubusercontent.com/AsIsacy/flickd/main/install.sh | ba
 
 ```bash
 git clone https://github.com/AsIsacy/flickd.git && cd flickd
-make install    # Build, package headless ~/Applications/Flickd.app, codesign, and start LaunchAgent
-make status     # Check daemon status and memory usage
+make test       # Run automated unit & gesture-conflict simulation tests
+make install    # Build, package /Applications/Flickd.app, codesign, migrate legacy files, and launch
+make status     # Check running process and memory usage
 make reload     # Hot-reload ~/.config/flickd/config.json (sends SIGHUP)
-make restart    # Restart the LaunchAgent
+make restart    # Restart /Applications/Flickd.app
 make logs       # View ~/Library/Logs/flickd.log
-make uninstall  # Stop and remove LaunchAgent and ~/Applications/Flickd.app
+make uninstall  # Quit and remove /Applications/Flickd.app (preserves config.json)
 ```
 
-### Grant Accessibility Permission
+### Grant Accessibility Permission & Launch at Login
 
-After `make install`, open **System Settings → Privacy & Security → Accessibility**, add `~/Applications/Flickd.app`, and enable it. `flickd` checks for permission every 3 seconds and activates automatically once granted—no restart required.
+1. On first GUI launch, `Flickd.app` automatically calls `AXIsProcessTrustedWithOptions` so macOS prompts and pre-populates **Flickd** in **System Settings → Privacy & Security → Accessibility**.
+2. If permission has not been granted yet, the menu bar icon highlights with a warning badge and clicking the top menu item opens Accessibility settings directly. `flickd` activates automatically within 3 seconds once granted—no restart required.
+3. Toggle **Launch at Login** directly from the menu bar (powered by macOS `SMAppService.mainApp`).
+
+### CLI Flags (Headless / Debug / Custom Config)
+
+```text
+/Applications/Flickd.app/Contents/MacOS/flickd [--headless] [--debug] [--prompt-accessibility] [--config <path>] [--help]
+```
+
+- `--headless`: run in the background without creating a menu bar icon (single-instance protection still applies; opening `/Applications/Flickd.app` later promotes it to show the menu bar icon).
+- `-d, --debug`: enable verbose debug logs in `~/Library/Logs/flickd.log`.
+- `--prompt-accessibility`: prompt for Accessibility permission even in `--headless` mode.
+- `-c, --config <path>`: load/save configuration from a custom JSON path.
 
 ## Configuration
 
-Edit `~/.config/flickd/config.json` and run `make reload` (or `pkill -HUP flickd`):
+Edit `~/.config/flickd/config.json` (or click **Open Config…** in the menu bar) and run `make reload` (or click **Reload Config**):
 
 ```json
 {
+  "gesturesEnabled": true,
   "reverseMouseScroll": true,
   "reverseMouseHorizontalScroll": false,
   "swipeFingers": 3,
   "swipeThreshold": 0.05,
   "axisDominance": 1.6,
   "maxSwipeDuration": 0.75,
+  "suppressScrollDuringSwipe": true,
+  "landingSkewWindow": 0.045,
+  "postSwipeCooldown": 0.20,
   "apps": {
     "com.google.Chrome": {
       "left":  { "key": "]", "modifiers": ["cmd", "shift"] },
@@ -87,12 +107,16 @@ Edit `~/.config/flickd/config.json` and run `make reload` (or `pkill -HUP flickd
 
 | Option | Default | Description |
 |---|---:|---|
+| `gesturesEnabled` | `true` | Master toggle for trackpad swipe gestures |
 | `reverseMouseScroll` | `true` | Reverse vertical scrolling for non-continuous external mice |
 | `reverseMouseHorizontalScroll` | `false` | Reverse horizontal scrolling for external mice |
 | `swipeFingers` | `3` | Number of fingers for swipe gestures (`2`–`5`) |
 | `swipeThreshold` | `0.05` | Normalized trackpad distance (`0.0`–`1.0`); lower is more sensitive |
 | `axisDominance` | `1.6` | Minimum primary-to-secondary axis ratio to prevent diagonal misfires |
 | `maxSwipeDuration` | `0.75` | Max seconds from touch start to trigger; prevents slow drift misfires |
+| `suppressScrollDuringSwipe` | `true` | Suppresses leaking 2-finger browser scroll navigation during 3+ finger swipes |
+| `landingSkewWindow` | `0.045` | Seconds to hold initial continuous scroll events for 3rd-finger landing skew |
+| `postSwipeCooldown` | `0.20` | Seconds after multi-finger liftoff to suppress trailing/inertial scroll events |
 | `apps` | Chrome & Safari | Map of macOS `CFBundleIdentifier` → `left` / `right` / `up` / `down` shortcuts |
 
 ## License

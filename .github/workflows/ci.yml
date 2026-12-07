@@ -12,10 +12,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Lint plist & localization resources
+        run: plutil -lint Info.plist Resources/*.lproj/Localizable.strings
+
+      - name: Run automated unit & simulation tests
+        run: make test
+
       - name: Build universal binary (arm64 + x86_64)
         run: make build-universal
 
-      - name: Package & verify signature
+      - name: Generate icon, package & verify signature
         run: make package VERSION=0.0.0-ci
 
       - name: Sanity-check CLI help

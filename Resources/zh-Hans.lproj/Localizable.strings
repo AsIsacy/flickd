@@ -1,0 +1,19 @@
+"status.running.zero" = "运行中 — 未检测到触控板";
+"status.running.one" = "运行中 — 已连接 1 台触控板";
+"status.running.many" = "运行中 — 已连接 %d 台触控板";
+"status.stopped" = "已停止";
+"status.ax_missing" = "需要辅助功能权限（设备控制和数据访问）— 点击打开设置";
+
+"menu.enable_gestures" = "启用触控板手势";
+"menu.reverse_scroll" = "反转鼠标滚轮方向";
+"menu.launch_at_login" = "登录时启动";
+"menu.launch_at_login.approval" = "登录时启动（需在系统设置中批准）";
+"menu.launch_at_login.unavailable" = "登录时启动（需要应用包）";
+"menu.open_config" = "打开配置文件…";
+"menu.reload_config" = "重新加载配置";
+"menu.view_logs" = "查看日志…";
+"menu.hide_icon" = "隐藏菜单栏图标";
+"menu.quit" = "退出 Flickd";
+
+"tooltip.normal" = "Flickd — 触控板手势与鼠标滚轮";
+"tooltip.ax_missing" = "Flickd — 需要辅助功能权限（设备控制和数据访问）";

@@ -27,14 +27,22 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Lint plist & localization resources
+        run: plutil -lint Info.plist Resources/*.lproj/Localizable.strings
+
+      - name: Run automated tests
+        run: make test
+
       - name: Build & package macOS Universal Release
         run: make package VERSION="${{ steps.ver.outputs.version }}"
 
-      - name: Verify binary architectures & CLI
+      - name: Verify bundle signature, architectures & CLI
         run: |
           VER="${{ steps.ver.outputs.version }}"
-          lipo -info "build/Flickd-v${VER}/Flickd.app/Contents/MacOS/flickd"
-          "./build/Flickd-v${VER}/Flickd.app/Contents/MacOS/flickd" --help
+          APP="build/Flickd-v${VER}/Flickd.app"
+          codesign --verify --deep --strict "${APP}"
+          lipo -info "${APP}/Contents/MacOS/flickd"
+          "${APP}/Contents/MacOS/flickd" --help
 
       - name: Publish GitHub Release
         env:
@@ -52,12 +60,13 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | bash
           \`\`\`
 
-          Or download \`Flickd-v${VER}-macos-universal.zip\`, unzip it, and run \`./install.sh\` inside the folder.
+          Or download \`Flickd-v${VER}-macos-universal.zip\`, unzip it, and run \`./install.sh\` inside the folder (or drag \`Flickd.app\` to \`/Applications\`).
 
-          > **Note (Unsigned / Ad-hoc Signed Build):** Because this open-source build is ad-hoc signed without an Apple Developer ID, if you download the zip via a browser macOS may quarantine it. Running \`./install.sh\` automatically clears the quarantine attribute (\`xattr -dr com.apple.quarantine\`).
+          > **Note (Ad-hoc Signed Open-Source Build):** Because this build is ad-hoc signed without a paid Apple Developer ID, macOS may quarantine browser-downloaded archives. Running \`./install.sh\` automatically clears the quarantine attribute (\`xattr -dr com.apple.quarantine /Applications/Flickd.app\`).
 
-          ### First-Time Permission
-          Open **System Settings → Privacy & Security → Accessibility**, add \`~/Applications/Flickd.app\`, and toggle it on. \`flickd\` detects the grant within 3 seconds automatically.
+          ### First-Time Setup
+          1. Launch \`/Applications/Flickd.app\` — it prompts automatically for Accessibility permission and opens **System Settings → Privacy & Security → Accessibility** if needed.
+          2. Toggle **Launch at Login** directly from the Flickd menu bar icon (powered by macOS \`SMAppService\`).
 
           ### Checksums
           \`\`\`

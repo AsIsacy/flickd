@@ -5,16 +5,35 @@ REPO="AsIsacy/flickd"
 APP_NAME="Flickd"
 BIN_NAME="flickd"
 BUNDLE_ID="com.asisacy.flickd"
-APP_DIR="${HOME}/Applications/${APP_NAME}.app"
-PLIST_DST="${HOME}/Library/LaunchAgents/${BUNDLE_ID}.plist"
+APP_DIR="/Applications/${APP_NAME}.app"
+LEGACY_APP_DIR="${HOME}/Applications/${APP_NAME}.app"
+LEGACY_PLIST="${HOME}/Library/LaunchAgents/${BUNDLE_ID}.plist"
 CONFIG_DIR="${HOME}/.config/flickd"
 CONFIG_DST="${CONFIG_DIR}/config.json"
 LOG_DIR="${HOME}/Library/Logs"
 LOG_FILE="${LOG_DIR}/flickd.log"
 
+stop_running_flickd() {
+  pkill -x "${BIN_NAME}" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -x "${BIN_NAME}" >/dev/null 2>&1 || return 0
+    sleep 0.2
+  done
+  if pgrep -x "${BIN_NAME}" >/dev/null 2>&1; then
+    pkill -KILL -x "${BIN_NAME}" 2>/dev/null || true
+    sleep 0.2
+  fi
+}
+
+cleanup_legacy_install() {
+  launchctl bootout "gui/$(id -u)" "${LEGACY_PLIST}" 2>/dev/null || true
+  rm -f "${LEGACY_PLIST}"
+  rm -rf "${LEGACY_APP_DIR}"
+}
+
 if [ "${1:-}" = "--uninstall" ]; then
-  launchctl bootout "gui/$(id -u)" "${PLIST_DST}" 2>/dev/null || true
-  rm -f "${PLIST_DST}"
+  stop_running_flickd
+  cleanup_legacy_install
   rm -rf "${APP_DIR}"
   echo "Uninstalled ${APP_NAME}. Config kept at ${CONFIG_DST}."
   exit 0
@@ -50,13 +69,20 @@ else
   SRC_DIR="$(dirname "${APP_FOUND}")"
 fi
 
-mkdir -p "${HOME}/Applications" "${CONFIG_DIR}" "${HOME}/Library/LaunchAgents" "${LOG_DIR}"
+mkdir -p "${CONFIG_DIR}" "${LOG_DIR}"
 
-# Stop existing LaunchAgent before replacing binary
-launchctl bootout "gui/$(id -u)" "${PLIST_DST}" 2>/dev/null || true
+echo "==> Migrating any legacy LaunchAgent / ~/Applications installation..."
+stop_running_flickd
+cleanup_legacy_install
+
 rm -rf "${APP_DIR}"
 ditto "${SRC_DIR}/${APP_NAME}.app" "${APP_DIR}"
 xattr -dr com.apple.quarantine "${APP_DIR}" 2>/dev/null || true
+
+if ! codesign --verify --deep --strict "${APP_DIR}" 2>/dev/null; then
+  codesign --force --sign - --identifier "${BUNDLE_ID}" "${APP_DIR}"
+  codesign --verify --deep --strict "${APP_DIR}"
+fi
 
 if [ ! -f "${CONFIG_DST}" ]; then
   if [ -f "${SRC_DIR}/config.example.json" ]; then
@@ -88,40 +114,18 @@ if [ ! -f "${CONFIG_DST}" ]; then
 JSON
   fi
   echo "==> Created default config: ${CONFIG_DST}"
+else
+  echo "==> Preserved existing config: ${CONFIG_DST}"
 fi
 
-cat > "${PLIST_DST}" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>${BUNDLE_ID}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>${APP_DIR}/Contents/MacOS/${BIN_NAME}</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>ProcessType</key>
-    <string>Interactive</string>
-    <key>StandardErrorPath</key>
-    <string>${LOG_FILE}</string>
-    <key>StandardOutPath</key>
-    <string>${LOG_FILE}</string>
-</dict>
-</plist>
-PLIST
-
-launchctl bootstrap "gui/$(id -u)" "${PLIST_DST}"
+open "${APP_DIR}" || true
 
 echo ""
-echo "Installed ${APP_DIR} and started LaunchAgent (${BUNDLE_ID})."
+echo "Installed and launched ${APP_DIR}."
 echo ""
-echo "Next step (first-time install):"
-echo "  1. Open System Settings -> Privacy & Security -> Accessibility"
-echo "  2. Add & enable: ${APP_DIR}"
-echo "  3. Check logs:   tail -f ${LOG_FILE}"
-echo "  4. Edit config:  ${CONFIG_DST} (reload via: pkill -HUP ${BIN_NAME})"
+echo "Next steps:"
+echo "  1. Grant Accessibility permission when prompted (or open System Settings -> Privacy & Security -> Accessibility -> Flickd)."
+echo "  2. Enable 'Launch at Login' from the Flickd menu bar icon (powered by SMAppService)."
+echo "  3. Headless mode (no menu bar icon): ${APP_DIR}/Contents/MacOS/${BIN_NAME} --headless"
+echo "  4. Config & logs: ${CONFIG_DST} | ${LOG_FILE}"
+echo "     (Reload config via menu bar or: pkill -HUP ${BIN_NAME})"

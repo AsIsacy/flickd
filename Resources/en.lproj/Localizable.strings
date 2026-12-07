@@ -1,0 +1,19 @@
+"status.running.zero" = "Running — No trackpads connected";
+"status.running.one" = "Running — 1 trackpad connected";
+"status.running.many" = "Running — %d trackpads connected";
+"status.stopped" = "Stopped";
+"status.ax_missing" = "Accessibility Permission Required — Click to Open Settings";
+
+"menu.enable_gestures" = "Enable Trackpad Gestures";
+"menu.reverse_scroll" = "Reverse Mouse Scroll";
+"menu.launch_at_login" = "Launch at Login";
+"menu.launch_at_login.approval" = "Launch at Login (Approval Required)";
+"menu.launch_at_login.unavailable" = "Launch at Login (App Bundle Required)";
+"menu.open_config" = "Open Config…";
+"menu.reload_config" = "Reload Config";
+"menu.view_logs" = "View Logs…";
+"menu.hide_icon" = "Hide Menu Bar Icon";
+"menu.quit" = "Quit Flickd";
+
+"tooltip.normal" = "Flickd — Trackpad Gestures & Mouse Scroll";
+"tooltip.ax_missing" = "Flickd — Accessibility Permission Required";
