@@ -8,7 +8,7 @@ CONFIG_DST      := $(HOME)/.config/flickd/config.json
 LOG_FILE        := $(HOME)/Library/Logs/flickd.log
 BUILD_DIR       := build
 MIN_MACOS       := 13.0
-VERSION         ?= 0.1.0
+VERSION         ?= 0.2.0
 ICON_ASSET      := assets/AppIcon.icns
 
 SRC_FILES       := $(sort $(wildcard src/*.swift))
